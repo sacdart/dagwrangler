@@ -5,7 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 from dagwrangler.audit.models import AuditFinding, AuditStatus, NodeAuditReport
-from dagwrangler.spec.models import AuditSignOff, FilterNode, JoinNode, PivotNode
+from dagwrangler.spec.models import (
+    AuditSignOff,
+    CastNode,
+    FillNaNode,
+    FilterNode,
+    JoinNode,
+    PivotNode,
+    RegexNode,
+    WindowNode,
+)
 
 _CARDINALITY_SATISFIES: dict[str, set[str]] = {
     "1:1": {"1:1", "1:m", "m:1", "m:m"},
@@ -276,6 +285,199 @@ def evaluate_filter_audit(
                 f"Filter dropped {drop_ratio:.2%} of rows "
                 f"({metrics['input_rows']} -> {metrics['output_rows']})"
             ),
+        ),
+        node.audit_signoffs,
+    )
+    return NodeAuditReport(
+        node_id=node.id,
+        op=node.op,
+        findings=[finding],
+        metrics=metrics,
+        output_columns=output_columns or [],
+    )
+
+
+def evaluate_cast_audit(
+    node: CastNode,
+    metrics: dict[str, Any],
+    *,
+    output_columns: list[str] | None = None,
+) -> NodeAuditReport:
+    """Evaluate new-null introduction and silent truncation gates for a `CastNode`."""
+    policy = node.audit
+    new_null_ratio = float(metrics["new_null_ratio"])
+    trunc_ratio = float(metrics["truncated_ratio"])
+    findings = [
+        apply_signoff(
+            _evaluate_upper_bound(
+                check="cast_new_nulls",
+                observed=new_null_ratio,
+                warn_threshold=policy.max_new_null_warn,
+                fail_threshold=policy.max_new_null_fail,
+                pass_message=f"Cast new-null ratio {new_null_ratio:.2%} within bounds",
+                breach_message=(
+                    f"Cast introduced {metrics['new_null_count']} new nulls "
+                    f"({new_null_ratio:.2%}) on {node.column!r} -> {node.target_type}"
+                ),
+                samples=list(metrics.get("failed_samples", [])),
+            ),
+            node.audit_signoffs,
+        ),
+        apply_signoff(
+            _evaluate_upper_bound(
+                check="cast_truncation",
+                observed=trunc_ratio,
+                warn_threshold=policy.max_truncation_warn,
+                fail_threshold=policy.max_truncation_fail,
+                pass_message=f"Cast truncation ratio {trunc_ratio:.2%} within bounds",
+                breach_message=(
+                    f"Cast silently truncated {metrics['truncated_count']} values "
+                    f"({trunc_ratio:.2%}) on {node.column!r} -> {node.target_type}"
+                ),
+                samples=list(metrics.get("truncated_samples", [])),
+            ),
+            node.audit_signoffs,
+        ),
+    ]
+    return NodeAuditReport(
+        node_id=node.id,
+        op=node.op,
+        findings=findings,
+        metrics=metrics,
+        output_columns=output_columns or [],
+    )
+
+
+def evaluate_fillna_audit(
+    node: FillNaNode,
+    metrics: dict[str, Any],
+    *,
+    output_columns: list[str] | None = None,
+) -> NodeAuditReport:
+    """Evaluate imputation volume and std-shift gates for a `FillNaNode`."""
+    policy = node.audit
+    fill_ratio = float(metrics["fill_ratio"])
+    std_shift = float(metrics["std_shift_ratio"])
+    findings = [
+        apply_signoff(
+            _evaluate_upper_bound(
+                check="fillna_imputation_ratio",
+                observed=fill_ratio,
+                warn_threshold=policy.max_fill_ratio_warn,
+                fail_threshold=policy.max_fill_ratio_fail,
+                pass_message=f"FillNA imputation ratio {fill_ratio:.2%} within bounds",
+                breach_message=(
+                    f"FillNA imputed {metrics['filled_count']} rows ({fill_ratio:.2%}) "
+                    f"using {node.strategy} ({metrics['fill_value_display']})"
+                ),
+            ),
+            node.audit_signoffs,
+        ),
+        apply_signoff(
+            _evaluate_upper_bound(
+                check="fillna_distribution_shift",
+                observed=std_shift,
+                warn_threshold=policy.max_std_shift_warn,
+                fail_threshold=policy.max_std_shift_fail,
+                pass_message=f"FillNA std shift {std_shift:.2%} within bounds",
+                breach_message=(
+                    f"FillNA shifted std by {std_shift:.2%} "
+                    f"(before={metrics['std_before']}, after={metrics['std_after']})"
+                ),
+            ),
+            node.audit_signoffs,
+        ),
+    ]
+    return NodeAuditReport(
+        node_id=node.id,
+        op=node.op,
+        findings=findings,
+        metrics=metrics,
+        output_columns=output_columns or [],
+    )
+
+
+def evaluate_regex_audit(
+    node: RegexNode,
+    metrics: dict[str, Any],
+    *,
+    output_columns: list[str] | None = None,
+) -> NodeAuditReport:
+    """Evaluate non-match ratio and all-null extraction gates for a `RegexNode`."""
+    policy = node.audit
+    non_match_ratio = float(metrics["non_match_ratio"])
+    all_null = bool(metrics.get("all_null_output", False))
+    findings = [
+        apply_signoff(
+            _evaluate_upper_bound(
+                check="regex_non_match_ratio",
+                observed=non_match_ratio,
+                warn_threshold=policy.max_non_match_warn,
+                fail_threshold=policy.max_non_match_fail,
+                pass_message=f"Regex non-match ratio {non_match_ratio:.2%} within bounds",
+                breach_message=(
+                    f"Regex failed to match {metrics['unmatched_count']}/"
+                    f"{metrics['non_null_input_count']} values ({non_match_ratio:.2%})"
+                ),
+                samples=list(metrics.get("unmatched_samples", [])),
+            ),
+            node.audit_signoffs,
+        )
+    ]
+    if all_null and policy.fail_on_all_null:
+        findings.append(
+            AuditFinding(
+                check="regex_all_null_output",
+                status="fail",
+                message=(
+                    f"Regex pattern {node.pattern!r} matched 0 non-null values on "
+                    f"{node.column!r}, producing an all-null output column"
+                ),
+                observed=1.0,
+                threshold=0.0,
+                samples=list(metrics.get("unmatched_samples", [])),
+            )
+        )
+    else:
+        findings.append(
+            AuditFinding(
+                check="regex_all_null_output",
+                status="pass",
+                message="Regex produced non-empty matches",
+                observed=1.0 if all_null else 0.0,
+                threshold=0.0,
+            )
+        )
+    return NodeAuditReport(
+        node_id=node.id,
+        op=node.op,
+        findings=findings,
+        metrics=metrics,
+        output_columns=output_columns or [],
+    )
+
+
+def evaluate_window_audit(
+    node: WindowNode,
+    metrics: dict[str, Any],
+    *,
+    output_columns: list[str] | None = None,
+) -> NodeAuditReport:
+    """Evaluate sort-key tie non-determinism gate for a `WindowNode`."""
+    policy = node.audit
+    tie_ratio = float(metrics["tie_row_ratio"])
+    finding = apply_signoff(
+        _evaluate_upper_bound(
+            check="window_order_ties",
+            observed=tie_ratio,
+            warn_threshold=policy.max_tie_row_ratio_warn,
+            fail_threshold=policy.max_tie_row_ratio_fail,
+            pass_message="Window order_by keys are unique within partitions",
+            breach_message=(
+                f"Window order_by ties detected: {metrics['tie_group_count']} tie group(s), "
+                f"{metrics['tied_row_count']}/{metrics['input_rows']} rows ({tie_ratio:.2%})"
+            ),
+            samples=list(metrics.get("tie_samples", [])),
         ),
         node.audit_signoffs,
     )

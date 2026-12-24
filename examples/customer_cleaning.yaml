@@ -1,0 +1,45 @@
+name: customer_cleaning
+version: 1
+nodes:
+  - id: raw_leads
+    op: source
+  - id: cast_amount
+    op: cast
+    input: raw_leads
+    column: amount_str
+    target_type: float64
+    output_column: amount_num
+    audit:
+      max_new_null_warn: 0.0
+    audit_signoffs:
+      - check: cast_new_nulls
+        observed: 0.2
+        max_allowed: 0.25
+        reason: Known legacy 'N/A' strings converted to null before imputation
+        signed_at: "2026-12-24T02:35:00Z"
+  - id: fill_amount
+    op: fillna
+    input: cast_amount
+    column: amount_num
+    strategy: constant
+    value: 0.0
+    audit:
+      max_fill_ratio_warn: 0.25
+      max_std_shift_warn: 0.5
+  - id: clean_phone
+    op: derive
+    input: fill_amount
+    output_column: phone_clean
+    expression: 'coalesce(regex_extract(raw_phone, r"(\d{3}-\d{4})"), "UNKNOWN")'
+  - id: ranked_leads
+    op: window
+    input: clean_phone
+    output_column: lead_rank
+    func: row_number
+    partition_by:
+      - region
+    order_by:
+      - created_at
+    audit:
+      max_tie_row_ratio_warn: 0.0
+output: ranked_leads

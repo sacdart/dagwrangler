@@ -2,9 +2,13 @@
 
 from dagwrangler.audit.gates import (
     apply_signoff,
+    evaluate_cast_audit,
+    evaluate_fillna_audit,
     evaluate_filter_audit,
     evaluate_join_audit,
     evaluate_pivot_audit,
+    evaluate_regex_audit,
+    evaluate_window_audit,
 )
 from dagwrangler.audit.models import (
     AuditFinding,
@@ -19,7 +23,11 @@ __all__ = [
     "NodeAuditReport",
     "PipelineAuditReport",
     "apply_signoff",
+    "evaluate_cast_audit",
+    "evaluate_fillna_audit",
     "evaluate_filter_audit",
     "evaluate_join_audit",
     "evaluate_pivot_audit",
+    "evaluate_regex_audit",
+    "evaluate_window_audit",
 ]

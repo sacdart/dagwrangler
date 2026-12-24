@@ -5,6 +5,11 @@ from typing import Any
 
 def core_version() -> str: ...
 def summarize_table(table: Any) -> tuple[int, int, list[str]]: ...
+def validate_expression(
+    expression: str,
+    available_columns: list[str],
+) -> dict[str, Any]: ...
+def parse_expression_json(expression: str) -> str: ...
 def audit_join(
     left: Any,
     right: Any,
@@ -35,6 +40,13 @@ def execute_pivot(
     aggfunc: str,
     fill_value: float | None,
 ) -> Any: ...
+def execute_unpivot(
+    table: Any,
+    id_vars: list[str],
+    value_vars: list[str],
+    var_name: str,
+    value_name: str,
+) -> Any: ...
 def execute_select(
     table: Any,
     columns: list[str],
@@ -49,3 +61,33 @@ def execute_groupby(
     by_cols: list[str],
     aggs: Sequence[tuple[str, str, str]],
 ) -> Any: ...
+def execute_cast(
+    table: Any,
+    column: str,
+    target_type: str,
+    output_column: str | None = None,
+) -> tuple[Any, dict[str, Any]]: ...
+def execute_fillna(
+    table: Any,
+    column: str,
+    strategy: str,
+    value_json: str | None = None,
+) -> tuple[Any, dict[str, Any]]: ...
+def execute_regex(
+    table: Any,
+    column: str,
+    mode: str,
+    pattern: str,
+    replacement: str = "",
+    group: int = 1,
+    output_column: str | None = None,
+) -> tuple[Any, dict[str, Any]]: ...
+def execute_derive(
+    table: Any,
+    output_column: str,
+    expression: str,
+) -> tuple[Any, dict[str, Any]]: ...
+def execute_window(
+    table: Any,
+    spec_json: str,
+) -> tuple[Any, dict[str, Any]]: ...
