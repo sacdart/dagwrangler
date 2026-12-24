@@ -41,3 +41,13 @@ def to_pyarrow_table(table: TableInput) -> pa.Table:
 def summarize_table(table: TableInput) -> tuple[int, int, list[str]]:
     """Summarize a tabular input in Rust via the Arrow C Data Interface."""
     return _core.summarize_table(to_arrow_stream(table))
+
+
+def profile_table(
+    table: TableInput,
+    *,
+    max_bins: int = 12,
+    top_k: int = 5,
+) -> list[dict[str, Any]]:
+    """Compute parallel per-column profiles (histograms, stats, top values) in Rust."""
+    return _core.profile_table(to_arrow_stream(table), max_bins=max_bins, top_k=top_k)

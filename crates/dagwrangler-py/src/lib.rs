@@ -18,9 +18,10 @@ use dagwrangler_core::ops::{
     execute_pivot as core_execute_pivot, execute_select as core_execute_select, AggFunc,
     FilterConditionSpec, GroupAggSpec,
 };
+use dagwrangler_core::profile::profile_batch as core_profile_batch;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use pyo3_arrow::PyTable;
 
 fn to_py_err(err: CoreError) -> PyErr {
@@ -47,6 +48,58 @@ fn summarize_table(table: PyTable) -> PyResult<(usize, usize, Vec<String>)> {
     let (batches, schema) = table.into_inner();
     let summary = dagwrangler_core::summarize_batches(schema.as_ref(), &batches);
     Ok((summary.num_rows, summary.num_columns, summary.column_names))
+}
+
+#[pyfunction]
+#[pyo3(signature = (table, max_bins=12, top_k=5))]
+fn profile_table<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    max_bins: usize,
+    top_k: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let batch = table_to_batch(table)?;
+    let profiles = core_profile_batch(&batch, max_bins, top_k).map_err(to_py_err)?;
+    let out_list = PyList::empty(py);
+    for col in profiles {
+        let d = PyDict::new(py);
+        d.set_item("name", col.name)?;
+        d.set_item("dtype", col.dtype)?;
+        d.set_item("kind", col.kind)?;
+        d.set_item("total_rows", col.total_rows)?;
+        d.set_item("null_count", col.null_count)?;
+        d.set_item("null_ratio", col.null_ratio)?;
+        d.set_item("distinct_count", col.distinct_count)?;
+        d.set_item("distinct_ratio", col.distinct_ratio)?;
+        d.set_item("min", col.min)?;
+        d.set_item("max", col.max)?;
+        d.set_item("mean", col.mean)?;
+        d.set_item("median", col.median)?;
+        d.set_item("std", col.std)?;
+
+        let hist_list = PyList::empty(py);
+        for bin in col.histogram {
+            let bd = PyDict::new(py);
+            bd.set_item("start", bin.start)?;
+            bd.set_item("end", bin.end)?;
+            bd.set_item("count", bin.count)?;
+            hist_list.append(bd)?;
+        }
+        d.set_item("histogram", hist_list)?;
+
+        let top_list = PyList::empty(py);
+        for item in col.top_values {
+            let td = PyDict::new(py);
+            td.set_item("value", item.value)?;
+            td.set_item("count", item.count)?;
+            td.set_item("ratio", item.ratio)?;
+            top_list.append(td)?;
+        }
+        d.set_item("top_values", top_list)?;
+
+        out_list.append(d)?;
+    }
+    Ok(out_list)
 }
 
 #[pyfunction]
@@ -372,6 +425,7 @@ fn execute_window<'py>(
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
     m.add_function(wrap_pyfunction!(summarize_table, m)?)?;
+    m.add_function(wrap_pyfunction!(profile_table, m)?)?;
     m.add_function(wrap_pyfunction!(validate_expression, m)?)?;
     m.add_function(wrap_pyfunction!(parse_expression_json, m)?)?;
     m.add_function(wrap_pyfunction!(audit_join, m)?)?;
