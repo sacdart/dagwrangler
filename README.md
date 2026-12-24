@@ -2,45 +2,56 @@
 
 `dagwrangler` bridges the gap between **interactive notebook exploration** and **reviewable data engineering**.
 
-Rather than hiding transformations inside black-box UI state or leaving analysts to catch silent data bugs by eye, it turns every multi-table join, pivot, and data-wrangling step into an audited, reproducible DAG node—surfacing **row-expansion ratios, orphan keys, duplicate-key aggregations, and column collisions** before they corrupt downstream work—and compiles the verified pipeline into clean, human-readable pandas code you can commit straight to Git.
+Rather than hiding transformations inside black-box UI state or leaving analysts to catch silent data bugs by eye, it turns every multi-table join, pivot, and data-wrangling step into an audited, reproducible DAG node—surfacing **row-expansion ratios, orphan keys, duplicate-key aggregations, and column collisions** before they corrupt downstream work—and compiles the verified pipeline into clean, human-readable **pandas**, **polars**, or **DuckDB** code you can commit straight to Git.
+
+See [docs/DESIGN.md](./docs/DESIGN.md) for the full architecture and product design blueprint.
 
 ## Core Design Direction
 
-- **Runtime Form**: Embedded notebook widget built with `anywidget` + React/TypeScript (`@xyflow/react`), targeting Jupyter, VS Code, and Colab.
-- **Source of Truth & Reviewable Artifacts**: Declarative pipeline specification (YAML / JSON) compiled into clean, pure pandas `.py` code—both committable to Git and reviewable in PRs.
-- **Tiered Audit Gates & Explicit Sign-Off**: `Pass` / `Warn` / `Fail` gates for silent data risks; warned steps require fixing or an explicit sign-off note before being marked verified, with optional generated runtime assertions.
-- **Planned Operator Scope**: Data sources, Join (`merge`), Pivot / Unpivot (`melt`), Filter / Select / GroupBy, derived columns, type casting, missing-value handling, regex cleaning, and window functions.
+- **Three-Stack Architecture**:
+  - **Rust Core (`arrow-rs` + `pyo3-arrow` + `rayon`)**: High-speed parallel execution, column profiling, join/pivot probing, and controlled expression parsing exposed to Python as `dagwrangler._core` via `maturin` and the Arrow C Data Interface.
+  - **Python Orchestration & Multi-Target Compiler**: Declarative YAML/JSON spec management, Arrow-interoperable inputs (`pandas`, `polars`, `pyarrow`, `duckdb`), `anywidget` bindings, and pluggable compilers for `pandas`, `polars`, `duckdb-sql`, and `duckdb-py` with zero `dagwrangler` runtime dependency.
+  - **Interactive Notebook UI (`React` + `TypeScript` + `@xyflow/react`)**: Top-bottom split combining Power Query's Diagram View (multi-table DAG) with VS Code Data Wrangler's node workbench (data grid, column stats, audit cards, and live generated code preview).
+- **Tiered Audit Gates & Drift-Invalidated Sign-Offs**: `Pass` / `Warn` / `Fail` gates for silent data risks. Warned steps require fixing or an explicit YAML sign-off with metric bounds (`observed`, `max_allowed`, `reason`, `timestamp`); if new data drifts past the bound, the sign-off automatically invalidates.
+- **Adaptive Execution**: Full exact computation in Rust below a configurable row threshold (e.g., 500k rows); fast sampled previews with a clear `Sampled` indicator above the threshold, with mandatory full-data auditing before verification, sign-off, or code export.
 
 ## Repository Structure
 
 ```text
 dagwrangler/
 ├── .agents/
-│   └── environment.json      # Repo-scoped automated environment setup config
+│   └── environment.json          # Repo-scoped automated environment setup config
 ├── .github/
 │   └── workflows/
-│       └── ci.yml            # Frontend & Python build, typecheck, lint, and test CI
-├── examples/                 # Example pipelines and notebooks (placeholder)
-├── frontend/                 # anywidget React + TypeScript + Vite + @xyflow/react frontend
+│       └── ci.yml                # Rust, frontend, and Python CI pipeline
+├── crates/
+│   ├── dagwrangler-core/         # Pure Rust Arrow/rayon engine, profiling, and audits
+│   └── dagwrangler-py/           # PyO3 + pyo3-arrow bindings compiled as dagwrangler._core
+├── docs/
+│   └── DESIGN.md                 # Architecture and product design blueprint
+├── examples/                     # Example pipelines and notebooks (placeholder)
+├── frontend/                     # anywidget React + TypeScript + Vite + @xyflow/react frontend
 │   ├── src/
-│   │   ├── types/            # anywidget model TypeScript definitions
-│   │   ├── App.tsx           # DAG canvas and audit status shell component
-│   │   ├── index.tsx         # anywidget ESM entrypoint
-│   │   ├── dev.tsx           # Local Vite dev preview entrypoint
-│   │   └── App.test.tsx      # Frontend smoke tests
+│   │   ├── types/                # anywidget model TypeScript definitions
+│   │   ├── App.tsx               # DAG canvas and audit status shell component
+│   │   ├── index.tsx             # anywidget ESM entrypoint
+│   │   ├── dev.tsx               # Local Vite dev preview entrypoint
+│   │   └── App.test.tsx          # Frontend smoke tests
 │   ├── package.json
 │   ├── tsconfig.json
 │   └── vite.config.ts
 ├── src/
 │   └── dagwrangler/
-│       ├── spec/             # Declarative YAML/JSON pipeline specification models
-│       ├── engine/           # DAG execution engine and operator registry
-│       ├── audit/            # Tiered audit gates and sign-off records
-│       ├── compiler/         # Human-readable pandas code compiler
-│       ├── widget/           # anywidget Python bindings
-│       └── static/           # Vite build output (widget.js / widget.css, gitignored)
+│       ├── _core.pyi             # Type stubs for compiled Rust extension
+│       ├── spec/                 # Declarative YAML/JSON pipeline specification models
+│       ├── engine/               # Arrow interop and DAG execution orchestration
+│       ├── audit/                # Tiered audit gates and sign-off records
+│       ├── compiler/             # Multi-target compiler (pandas, polars, duckdb-sql, duckdb-py)
+│       ├── widget/               # anywidget Python bindings
+│       └── static/               # Vite build output (widget.js / widget.css, gitignored)
 ├── tests/
-│   └── test_smoke.py         # Python package and built asset smoke tests
+│   └── test_smoke.py             # Package, widget asset, and multi-engine Arrow interop tests
+├── Cargo.toml
 └── pyproject.toml
 ```
 
@@ -48,22 +59,29 @@ dagwrangler/
 
 ### Prerequisites
 
-Python 3.12+, [`uv`](https://docs.astral.sh/uv/), Node.js 22+, and [`pnpm`](https://pnpm.io/).
+Rust 1.85+ (`cargo`, `clippy`, `rustfmt`), Python 3.12+, [`uv`](https://docs.astral.sh/uv/), Node.js 22+, and [`pnpm`](https://pnpm.io/).
 
 ```bash
-# Install Python dependencies (including dev dependencies)
+# Sync Python dependencies and compile the Rust extension via maturin
 uv sync
 
-# Install frontend dependencies
-pnpm --dir frontend install
+# Optional: rebuild the Rust extension directly during rapid Rust iteration
+uv run maturin develop --manifest-path crates/dagwrangler-py/Cargo.toml
 
-# Build anywidget frontend static assets into src/dagwrangler/static/
+# Install frontend dependencies and build widget assets
+pnpm --dir frontend install
 pnpm --dir frontend build
 ```
 
 ### Checks & Tests
 
 ```bash
+# Rust format, clippy, and core unit tests
+cargo fmt --all -- --check
+cargo clippy -p dagwrangler-core --all-targets -- -D warnings
+cargo clippy -p dagwrangler-py --lib --features extension-module -- -D warnings
+cargo test -p dagwrangler-core
+
 # Frontend typecheck, tests, and build
 pnpm --dir frontend typecheck
 pnpm --dir frontend test

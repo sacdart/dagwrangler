@@ -1,5 +1,11 @@
-"""Compiler from verified DAG specs to clean, human-readable pandas code.
+"""Pluggable multi-target compiler for verified DAG specs.
 
-Generates reproducible, Git-reviewable Python modules with optional runtime assertions
-derived from each step's audit contract and acknowledgement records.
+Compiles declarative YAML/JSON pipelines into clean, human-readable code with zero
+`dagwrangler` runtime dependency across four target backends:
+
+- ``pandas``: step-by-step pure functions + ``run_pipeline(...)`` with ``validate=``
+  and drift-bounded assertions.
+- ``polars``: idiomatic eager/lazy Polars Python module with schema and audit guards.
+- ``duckdb-sql``: structured CTE SQL pipeline with verification queries.
+- ``duckdb-py``: standalone Python runner wrapping the generated DuckDB SQL pipeline.
 """

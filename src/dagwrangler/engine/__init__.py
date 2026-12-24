@@ -1,6 +1,9 @@
 """DAG execution engine and operator registry.
 
-Executes declarative pipeline nodes over pandas DataFrames: data sources, joins,
-pivots/unpivots, filter, select, groupby aggregations, derived columns, type casting,
-missing-value handling, regex cleaning, and window functions.
+Coordinates Arrow-native execution in the Rust core crate (`dagwrangler._core`)
+with zero-copy interop across pandas, polars, pyarrow, and DuckDB inputs.
 """
+
+from dagwrangler.engine.interop import TableInput, summarize_table, to_arrow_stream
+
+__all__ = ["TableInput", "summarize_table", "to_arrow_stream"]
