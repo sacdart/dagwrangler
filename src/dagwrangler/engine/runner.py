@@ -14,19 +14,29 @@ from dagwrangler import _core
 from dagwrangler.audit import (
     NodeAuditReport,
     PipelineAuditReport,
+    evaluate_cast_audit,
+    evaluate_fillna_audit,
     evaluate_filter_audit,
     evaluate_join_audit,
     evaluate_pivot_audit,
+    evaluate_regex_audit,
+    evaluate_window_audit,
 )
 from dagwrangler.engine.interop import TableInput, to_pyarrow_table
 from dagwrangler.spec import (
+    CastNode,
+    DeriveNode,
+    FillNaNode,
     FilterNode,
     GroupByNode,
     JoinNode,
     PipelineSpec,
     PivotNode,
+    RegexNode,
     SelectNode,
     SourceNode,
+    UnpivotNode,
+    WindowNode,
 )
 
 
@@ -130,6 +140,26 @@ def run_pipeline(
             )
             continue
 
+        if isinstance(node, UnpivotNode):
+            inp_tbl = node_tables[node.input]
+            out_tbl = _core.execute_unpivot(
+                inp_tbl,
+                node.id_vars,
+                node.value_vars,
+                node.var_name,
+                node.value_name,
+            )
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                NodeAuditReport(
+                    node_id=node.id,
+                    op=node.op,
+                    metrics={"rows": out_tbl.num_rows, "columns": out_tbl.num_columns},
+                    output_columns=list(out_tbl.column_names),
+                )
+            )
+            continue
+
         if isinstance(node, SelectNode):
             inp_tbl = node_tables[node.input]
             renames = list(node.rename.items())
@@ -167,6 +197,87 @@ def run_pipeline(
                     metrics={"rows": out_tbl.num_rows, "columns": out_tbl.num_columns},
                     output_columns=list(out_tbl.column_names),
                 )
+            )
+            continue
+
+        if isinstance(node, CastNode):
+            inp_tbl = node_tables[node.input]
+            out_tbl, cmetrics = _core.execute_cast(
+                inp_tbl,
+                node.column,
+                node.target_type,
+                node.output_column,
+            )
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                evaluate_cast_audit(node, cmetrics, output_columns=list(out_tbl.column_names))
+            )
+            continue
+
+        if isinstance(node, FillNaNode):
+            inp_tbl = node_tables[node.input]
+            val_json = json.dumps(node.value) if node.value is not None else None
+            out_tbl, nametrics = _core.execute_fillna(
+                inp_tbl,
+                node.column,
+                node.strategy,
+                val_json,
+            )
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                evaluate_fillna_audit(node, nametrics, output_columns=list(out_tbl.column_names))
+            )
+            continue
+
+        if isinstance(node, RegexNode):
+            inp_tbl = node_tables[node.input]
+            out_tbl, rmetrics = _core.execute_regex(
+                inp_tbl,
+                node.column,
+                node.mode,
+                node.pattern,
+                node.replacement,
+                node.group,
+                node.output_column,
+            )
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                evaluate_regex_audit(node, rmetrics, output_columns=list(out_tbl.column_names))
+            )
+            continue
+
+        if isinstance(node, DeriveNode):
+            inp_tbl = node_tables[node.input]
+            out_tbl, dmetrics = _core.execute_derive(inp_tbl, node.output_column, node.expression)
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                NodeAuditReport(
+                    node_id=node.id,
+                    op=node.op,
+                    metrics=dmetrics,
+                    output_columns=list(out_tbl.column_names),
+                )
+            )
+            continue
+
+        if isinstance(node, WindowNode):
+            inp_tbl = node_tables[node.input]
+            win_payload = json.dumps(
+                {
+                    "output_column": node.output_column,
+                    "func": node.func,
+                    "column": node.column,
+                    "partition_by": node.partition_by,
+                    "order_by": node.order_by,
+                    "descending": node.descending,
+                    "offset": node.offset,
+                    "window_size": node.window_size,
+                }
+            )
+            out_tbl, wmetrics = _core.execute_window(inp_tbl, win_payload)
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                evaluate_window_audit(node, wmetrics, output_columns=list(out_tbl.column_names))
             )
             continue
 

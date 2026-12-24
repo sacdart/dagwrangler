@@ -1,7 +1,9 @@
 //! Core Arrow-native execution, profiling, and auditing primitives for `dagwrangler`.
 
 pub mod audit;
+pub mod cleaning;
 pub mod error;
+pub mod expr;
 pub mod key;
 pub mod ops;
 
@@ -312,5 +314,183 @@ mod tests {
             .unwrap();
         assert_eq!(total_col.value(0), 25.0);
         assert_eq!(total_col.value(1), 80.0);
+    }
+
+    #[test]
+    fn validates_and_evaluates_controlled_expressions() {
+        use crate::expr::validate_expression;
+        use arrow_array::Array;
+        use serde_json::json;
+
+        let cols = vec!["raw_phone".to_string(), "amount".to_string()];
+        let ok = validate_expression(
+            r#"coalesce(regex_extract(raw_phone, r"(\d{3}-\d{4})"), "UNKNOWN")"#,
+            &cols,
+        );
+        assert!(ok.valid, "expected valid: {:?}", ok.error);
+        assert_eq!(ok.referenced_columns, vec!["raw_phone"]);
+        assert!(!ok.ast_json.is_empty());
+
+        let missing_col = validate_expression("unknown_col + 1", &cols);
+        assert!(!missing_col.valid);
+        assert!(missing_col.error.unwrap().contains("unknown column"));
+
+        let bad_regex = validate_expression(r#"regex_extract(raw_phone, r"([unclosed")"#, &cols);
+        assert!(!bad_regex.valid);
+        assert!(bad_regex.error.unwrap().contains("invalid regex"));
+
+        let bad_fn = validate_expression("eval('1+1')", &cols);
+        assert!(!bad_fn.valid);
+        assert!(bad_fn.error.unwrap().contains("unsupported function"));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("raw_phone", DataType::Utf8, true),
+            Field::new("amount", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("call 555-1234"),
+                    Some("no phone"),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![Some(10.0), Some(0.0), Some(5.0)])),
+            ],
+        )
+        .expect("valid batch");
+
+        let (derived, dmetrics) = crate::cleaning::execute_derive(
+            &batch,
+            "phone_clean",
+            r#"coalesce(regex_extract(raw_phone, r"(\d{3}-\d{4})"), "UNKNOWN")"#,
+        )
+        .expect("derive");
+        assert_eq!(dmetrics.null_count, 0);
+        let phone_col = derived
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(phone_col.value(0), "555-1234");
+        assert_eq!(phone_col.value(1), "UNKNOWN");
+        assert_eq!(phone_col.value(2), "UNKNOWN");
+
+        // Division by zero yields NULL rather than inf/panic.
+        let (ratio_batch, rmetrics) =
+            crate::cleaning::execute_derive(&batch, "safe_div", "10 / amount").expect("div");
+        assert_eq!(rmetrics.null_count, 1);
+        let div_col = ratio_batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(div_col.is_null(1));
+        assert_eq!(div_col.value(0), 1.0);
+        assert_eq!(json!(div_col.value(2)), json!(2.0));
+    }
+
+    #[test]
+    fn executes_cast_fillna_regex_unpivot_and_window_with_audits() {
+        use crate::cleaning::{
+            execute_cast, execute_fillna, execute_regex, execute_unpivot, execute_window,
+            WindowSpec,
+        };
+        use arrow_array::Array;
+        use serde_json::json;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("amt_str", DataType::Utf8, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new("phone", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "a", "b"])),
+                Arc::new(Int64Array::from(vec![2, 1, 1, 1])),
+                Arc::new(StringArray::from(vec![
+                    Some("12.7"),
+                    Some("N/A"),
+                    Some("20.0"),
+                    Some("30.0"),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(10.0),
+                    None,
+                    Some(20.0),
+                    Some(30.0),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("p-111"),
+                    Some("invalid"),
+                    Some("p-222"),
+                    None,
+                ])),
+            ],
+        )
+        .expect("valid cleaning batch");
+
+        let (casted_f, cf_metrics) =
+            execute_cast(&batch, "amt_str", "float64", Some("amt_f")).expect("cast float");
+        assert_eq!(cf_metrics.new_null_count, 1);
+        assert_eq!(cf_metrics.failed_samples, vec!["N/A"]);
+
+        let (casted_i, ci_metrics) =
+            execute_cast(&casted_f, "amt_f", "int64", Some("amt_i")).expect("cast int");
+        assert_eq!(ci_metrics.truncated_count, 1);
+        assert_eq!(ci_metrics.truncated_samples, vec!["12.7 -> 12"]);
+        let i_col = casted_i
+            .column(casted_i.schema().index_of("amt_i").unwrap())
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(i_col.value(0), 12);
+
+        let (filled, f_metrics) =
+            execute_fillna(&casted_i, "score", "constant", Some(&json!(100.0))).expect("fillna");
+        assert_eq!(f_metrics.filled_count, 1);
+        assert!((f_metrics.fill_ratio - 0.25).abs() < 1e-9);
+        assert!(f_metrics.std_shift_ratio > 0.5);
+
+        let (reg, r_metrics) =
+            execute_regex(&filled, "phone", "extract", r"p-(\d+)", "", 1, Some("code"))
+                .expect("regex");
+        assert_eq!(r_metrics.matched_count, 2);
+        assert_eq!(r_metrics.unmatched_count, 1);
+        assert!(!r_metrics.all_null_output);
+        assert_eq!(r_metrics.unmatched_samples, vec!["invalid"]);
+
+        let (win, w_metrics) = execute_window(
+            &reg,
+            &WindowSpec {
+                output_column: "rn".into(),
+                func: "row_number".into(),
+                column: None,
+                partition_by: vec!["grp".into()],
+                order_by: vec!["ts".into()],
+                descending: false,
+                offset: 1,
+                window_size: 2,
+            },
+        )
+        .expect("window");
+        assert_eq!(w_metrics.tie_group_count, 1);
+        assert_eq!(w_metrics.tied_row_count, 2);
+        assert!((w_metrics.tie_row_ratio - 0.5).abs() < 1e-9);
+        assert_eq!(w_metrics.tie_samples, vec![("a | 1".to_string(), 2)]);
+        assert_eq!(win.num_rows(), 4);
+
+        let unpivoted = execute_unpivot(
+            &batch,
+            &["grp".into(), "ts".into()],
+            &["score".into(), "ts".into()],
+            "metric",
+            "val",
+        )
+        .expect("unpivot");
+        assert_eq!(unpivoted.num_rows(), 8);
     }
 }

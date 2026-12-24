@@ -16,6 +16,19 @@ Cardinality = Literal["1:1", "1:m", "m:1", "m:m"]
 JoinHow = Literal["inner", "left", "right", "outer"]
 AggName = Literal["sum", "mean", "min", "max", "count", "first"]
 FilterOp = Literal["==", "!=", ">", ">=", "<", "<=", "is_null", "not_null", "in"]
+CastTarget = Literal["int64", "float64", "string", "bool"]
+FillNaStrategy = Literal["constant", "mean", "median", "mode", "zero"]
+RegexMode = Literal["extract", "replace"]
+WindowFunc = Literal[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "lag",
+    "lead",
+    "cumsum",
+    "rolling_sum",
+    "rolling_mean",
+]
 
 
 def _validate_identifier(value: str, label: str) -> str:
@@ -68,6 +81,47 @@ class FilterAuditPolicy(BaseModel):
 
     max_drop_ratio_warn: float = 0.95
     max_drop_ratio_fail: float | None = None
+
+
+class CastAuditPolicy(BaseModel):
+    """Threshold policy for type-casting null introduction and silent truncation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_new_null_warn: float = 0.0
+    max_new_null_fail: float | None = None
+    max_truncation_warn: float = 0.0
+    max_truncation_fail: float | None = None
+
+
+class FillNaAuditPolicy(BaseModel):
+    """Threshold policy for missing-value imputation volume and distribution shift."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_fill_ratio_warn: float = 0.25
+    max_fill_ratio_fail: float | None = None
+    max_std_shift_warn: float = 0.15
+    max_std_shift_fail: float | None = None
+
+
+class RegexAuditPolicy(BaseModel):
+    """Threshold policy for regex non-match rate and empty-output failure."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_non_match_warn: float = 0.05
+    max_non_match_fail: float | None = None
+    fail_on_all_null: bool = True
+
+
+class WindowAuditPolicy(BaseModel):
+    """Threshold policy for window sort-key tie non-determinism."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_tie_row_ratio_warn: float = 0.0
+    max_tie_row_ratio_fail: float | None = None
 
 
 class FilterCondition(BaseModel):
@@ -198,6 +252,29 @@ class PivotNode(BaseModel):
         return [self.input]
 
 
+class UnpivotNode(BaseModel):
+    """Reshape wide columns into long variable/value rows deterministically."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["unpivot"] = "unpivot"
+    input: str
+    id_vars: list[str] = Field(default_factory=list)
+    value_vars: list[str] = Field(min_length=1)
+    var_name: str = "variable"
+    value_name: str = "value"
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id", "var_name", "value_name")
+    @classmethod
+    def _check_idents(cls, value: str) -> str:
+        return _validate_identifier(value, "identifier")
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
 class SelectNode(BaseModel):
     """Column projection and optional rename node."""
 
@@ -261,8 +338,169 @@ class GroupByNode(BaseModel):
         return [self.input]
 
 
+class CastNode(BaseModel):
+    """Type-casting node auditing coerced new nulls and silent float-to-int truncation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["cast"] = "cast"
+    input: str
+    column: str
+    target_type: CastTarget
+    output_column: str | None = None
+    audit: CastAuditPolicy = Field(default_factory=CastAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    @field_validator("output_column")
+    @classmethod
+    def _check_output_column(cls, value: str | None) -> str | None:
+        if value is not None:
+            return _validate_identifier(value, "output_column")
+        return value
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class FillNaNode(BaseModel):
+    """Missing-value imputation node auditing fill volume and std distribution shift."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["fillna"] = "fillna"
+    input: str
+    column: str
+    strategy: FillNaStrategy = "constant"
+    value: Any = None
+    audit: FillNaAuditPolicy = Field(default_factory=FillNaAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    @model_validator(mode="after")
+    def _check_constant_value(self) -> FillNaNode:
+        if self.strategy == "constant" and self.value is None:
+            msg = "FillNa strategy 'constant' requires a non-null value"
+            raise ValueError(msg)
+        return self
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class RegexNode(BaseModel):
+    """Regex extract or replace node auditing non-match rate and all-null extraction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["regex"] = "regex"
+    input: str
+    column: str
+    mode: RegexMode = "extract"
+    pattern: str
+    replacement: str = ""
+    group: int = Field(default=1, ge=0)
+    output_column: str | None = None
+    audit: RegexAuditPolicy = Field(default_factory=RegexAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    @field_validator("output_column")
+    @classmethod
+    def _check_output_column(cls, value: str | None) -> str | None:
+        if value is not None:
+            return _validate_identifier(value, "output_column")
+        return value
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class DeriveNode(BaseModel):
+    """Computed column powered by a safe Rust-parsed controlled expression."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["derive"] = "derive"
+    input: str
+    output_column: str
+    expression: str = Field(min_length=1)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id", "output_column")
+    @classmethod
+    def _check_idents(cls, value: str) -> str:
+        return _validate_identifier(value, "identifier")
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class WindowNode(BaseModel):
+    """Window function node auditing non-deterministic order-by ties."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["window"] = "window"
+    input: str
+    output_column: str
+    func: WindowFunc
+    column: str | None = None
+    partition_by: list[str] = Field(default_factory=list)
+    order_by: list[str] = Field(min_length=1)
+    descending: bool = False
+    offset: int = Field(default=1, ge=1)
+    window_size: int = Field(default=3, ge=1)
+    audit: WindowAuditPolicy = Field(default_factory=WindowAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id", "output_column")
+    @classmethod
+    def _check_idents(cls, value: str) -> str:
+        return _validate_identifier(value, "identifier")
+
+    @model_validator(mode="after")
+    def _check_column(self) -> WindowNode:
+        needs_col = self.func in ("lag", "lead", "cumsum", "rolling_sum", "rolling_mean")
+        if needs_col and self.column is None:
+            msg = f"Window function {self.func!r} requires a column"
+            raise ValueError(msg)
+        return self
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
 type PipelineNode = Annotated[
-    SourceNode | JoinNode | PivotNode | SelectNode | FilterNode | GroupByNode,
+    SourceNode
+    | JoinNode
+    | PivotNode
+    | UnpivotNode
+    | SelectNode
+    | FilterNode
+    | GroupByNode
+    | CastNode
+    | FillNaNode
+    | RegexNode
+    | DeriveNode
+    | WindowNode,
     Field(discriminator="op"),
 ]
 

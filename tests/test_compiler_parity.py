@@ -15,6 +15,11 @@ from dagwrangler.engine import run_pipeline
 from dagwrangler.spec import (
     AggregationSpec,
     AuditSignOff,
+    CastAuditPolicy,
+    CastNode,
+    DeriveNode,
+    FillNaAuditPolicy,
+    FillNaNode,
     FilterCondition,
     FilterNode,
     GroupByNode,
@@ -23,8 +28,13 @@ from dagwrangler.spec import (
     PipelineSpec,
     PivotAuditPolicy,
     PivotNode,
+    RegexAuditPolicy,
+    RegexNode,
     SelectNode,
     SourceNode,
+    UnpivotNode,
+    WindowAuditPolicy,
+    WindowNode,
 )
 
 
@@ -256,3 +266,265 @@ def test_compiled_runtime_assertions_catch_drifted_orphans() -> None:
     ddb_art = compile_pipeline(spec, target="duckdb-py", audit_report=rust_res.audit_report)
     with pytest.raises(AssertionError, match="orphan"):
         _exec_module(ddb_art.code)["run_pipeline"](orders_drifted, users_pd)
+
+
+def _cleaning_pipeline_spec() -> PipelineSpec:
+    return PipelineSpec(
+        name="cleaning_parity",
+        nodes=[
+            SourceNode(id="leads"),
+            CastNode(
+                id="cast_f",
+                input="leads",
+                column="amount_str",
+                target_type="float64",
+                output_column="amount_f",
+                audit=CastAuditPolicy(max_new_null_warn=0.0),
+                audit_signoffs=[
+                    AuditSignOff(
+                        check="cast_new_nulls",
+                        observed=0.2,
+                        max_allowed=0.25,
+                        reason="Legacy N/A values allowed",
+                        signed_at="2026-12-24T02:35:00Z",
+                    )
+                ],
+            ),
+            CastNode(
+                id="cast_i",
+                input="cast_f",
+                column="amount_f",
+                target_type="int64",
+                output_column="amount_i",
+                audit=CastAuditPolicy(max_truncation_warn=0.0),
+                audit_signoffs=[
+                    AuditSignOff(
+                        check="cast_truncation",
+                        observed=0.25,
+                        max_allowed=0.35,
+                        reason="Truncate cents to whole dollars",
+                        signed_at="2026-12-24T02:35:00Z",
+                    )
+                ],
+            ),
+            FillNaNode(
+                id="fill_amt",
+                input="cast_i",
+                column="amount_f",
+                strategy="constant",
+                value=0.0,
+                audit=FillNaAuditPolicy(max_fill_ratio_warn=0.25, max_std_shift_warn=0.5),
+            ),
+            RegexNode(
+                id="clean_tag",
+                input="fill_amt",
+                column="raw_tag",
+                mode="replace",
+                pattern=r"\s+",
+                replacement="_",
+                output_column="tag_norm",
+                audit=RegexAuditPolicy(max_non_match_warn=1.0),
+            ),
+            DeriveNode(
+                id="phone_derived",
+                input="clean_tag",
+                output_column="phone_clean",
+                expression=r'coalesce(regex_extract(raw_phone, r"(\d{3}-\d{4})"), "UNKNOWN")',
+            ),
+            DeriveNode(
+                id="flagged",
+                input="phone_derived",
+                output_column="tier_flag",
+                expression='if(amount_f >= 20, "high", "low")',
+            ),
+            WindowNode(
+                id="ranked",
+                input="flagged",
+                output_column="cum_amt",
+                func="cumsum",
+                column="amount_f",
+                partition_by=["grp"],
+                order_by=["ts"],
+                audit=WindowAuditPolicy(max_tie_row_ratio_warn=0.0),
+            ),
+        ],
+        output="ranked",
+    )
+
+
+def _cleaning_sample() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "grp": ["a", "a", "b", "b", "b"],
+            "ts": [2, 1, 1, 2, 3],
+            "amount_str": ["12.7", "20.0", "N/A", "30.0", "5.0"],
+            "raw_tag": ["hot lead", "cold", "warm lead", "vip", "new lead"],
+            "raw_phone": ["tel 555-1234", "none", "555-9876", None, "bad"],
+        }
+    )
+
+
+def test_phase2a_cleaning_pipeline_parity_across_five_engines() -> None:
+    spec = _cleaning_pipeline_spec()
+    leads_pd = _cleaning_sample()
+    leads_pl = pl.from_pandas(leads_pd)
+
+    rust_res = run_pipeline(spec, {"leads": leads_pd}, force_full=True)
+    assert rust_res.audit_report.is_verified, rust_res.audit_report.blocking_findings()
+    rust_norm = _normalize_rows(rust_res.output_table)
+
+    pd_art = compile_pipeline(spec, target="pandas", audit_report=rust_res.audit_report)
+    assert verify_sync(spec, pd_art.code)
+    pd_out = _exec_module(pd_art.code)["run_pipeline"](leads_pd)
+    assert _normalize_rows(pd_out) == rust_norm
+
+    pl_art = compile_pipeline(spec, target="polars", audit_report=rust_res.audit_report)
+    assert verify_sync(spec, pl_art.code)
+    pl_out = _exec_module(pl_art.code)["run_pipeline"](leads_pl)
+    assert _normalize_rows(pl_out) == rust_norm
+
+    ddb_py_art = compile_pipeline(spec, target="duckdb-py", audit_report=rust_res.audit_report)
+    assert verify_sync(spec, ddb_py_art.code)
+    ddb_py_out = _exec_module(ddb_py_art.code)["run_pipeline"](leads_pd)
+    assert _normalize_rows(ddb_py_out) == rust_norm
+
+    ddb_sql_art = compile_pipeline(spec, target="duckdb-sql", audit_report=rust_res.audit_report)
+    assert verify_sync(spec, ddb_sql_art.code)
+    con = duckdb.connect()
+    try:
+        con.register("leads", leads_pd)
+        ddb_sql_out = con.sql(ddb_sql_art.code).arrow().read_all()
+    finally:
+        con.close()
+    assert _normalize_rows(ddb_sql_out) == rust_norm
+
+
+def test_unpivot_parity_across_five_engines() -> None:
+    spec = PipelineSpec(
+        name="unpivot_parity",
+        nodes=[
+            SourceNode(id="metrics"),
+            UnpivotNode(
+                id="melted",
+                input="metrics",
+                id_vars=["region"],
+                value_vars=["q1", "q2"],
+                var_name="quarter",
+                value_name="revenue",
+            ),
+        ],
+        output="melted",
+    )
+    df_pd = pd.DataFrame({"region": ["US", "EU"], "q1": [10.0, 20.0], "q2": [30.0, 40.0]})
+    df_pl = pl.from_pandas(df_pd)
+
+    rust_res = run_pipeline(spec, {"metrics": df_pd}, force_full=True)
+    assert rust_res.audit_report.is_verified
+    rust_norm = _normalize_rows(rust_res.output_table)
+
+    pd_out = _exec_module(
+        compile_pipeline(spec, target="pandas", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](df_pd)
+    assert _normalize_rows(pd_out) == rust_norm
+
+    pl_out = _exec_module(
+        compile_pipeline(spec, target="polars", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](df_pl)
+    assert _normalize_rows(pl_out) == rust_norm
+
+    ddb_py_out = _exec_module(
+        compile_pipeline(spec, target="duckdb-py", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](df_pd)
+    assert _normalize_rows(ddb_py_out) == rust_norm
+
+    ddb_sql = compile_pipeline(spec, target="duckdb-sql", audit_report=rust_res.audit_report).code
+    con = duckdb.connect()
+    try:
+        con.register("metrics", df_pd)
+        ddb_sql_out = con.sql(ddb_sql).arrow().read_all()
+    finally:
+        con.close()
+    assert _normalize_rows(ddb_sql_out) == rust_norm
+
+
+@pytest.mark.parametrize(
+    ("func", "col"),
+    [
+        ("row_number", None),
+        ("rank", None),
+        ("dense_rank", None),
+        ("lag", "val"),
+        ("lead", "val"),
+        ("cumsum", "val"),
+        ("rolling_sum", "val"),
+        ("rolling_mean", "val"),
+    ],
+)
+def test_window_functions_parity_across_engines(func: str, col: str | None) -> None:
+    df_pd = pd.DataFrame(
+        {
+            "grp": ["a", "a", "a", "b", "b"],
+            "ts": [1, 2, 3, 1, 2],
+            "val": [10.0, 20.0, 30.0, 5.0, 15.0],
+        }
+    )
+    df_pl = pl.from_pandas(df_pd)
+    spec = PipelineSpec(
+        name=f"win_{func}",
+        nodes=[
+            SourceNode(id="events"),
+            WindowNode(
+                id="win_step",
+                input="events",
+                output_column="out_val",
+                func=func,  # type: ignore[arg-type]
+                column=col,
+                partition_by=["grp"],
+                order_by=["ts"],
+                window_size=2,
+            ),
+        ],
+        output="win_step",
+    )
+    rust_res = run_pipeline(spec, {"events": df_pd}, force_full=True)
+    assert rust_res.audit_report.is_verified
+    rust_norm = _normalize_rows(rust_res.output_table)
+
+    pd_out = _exec_module(
+        compile_pipeline(spec, target="pandas", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](df_pd)
+    assert _normalize_rows(pd_out) == rust_norm
+
+    pl_out = _exec_module(
+        compile_pipeline(spec, target="polars", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](df_pl)
+    assert _normalize_rows(pl_out) == rust_norm
+
+    ddb_py_out = _exec_module(
+        compile_pipeline(spec, target="duckdb-py", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](df_pd)
+    assert _normalize_rows(ddb_py_out) == rust_norm
+
+
+def test_compiled_runtime_assertions_catch_cast_and_window_drift() -> None:
+    spec = _cleaning_pipeline_spec()
+    leads_pd = _cleaning_sample()
+    rust_res = run_pipeline(spec, {"leads": leads_pd}, force_full=True)
+
+    # Drifted cast nulls (3/5 = 60% > 25% bound)
+    leads_bad_cast = leads_pd.copy()
+    leads_bad_cast["amount_str"] = ["bad1", "bad2", "bad3", "10.0", "20.0"]
+
+    # Drifted window ties (2/5 rows tied > 0% bound)
+    leads_tied = leads_pd.copy()
+    leads_tied["ts"] = [1, 1, 1, 2, 3]
+
+    for target in ("pandas", "polars", "duckdb-py"):
+        art = compile_pipeline(spec, target=target, audit_report=rust_res.audit_report)
+        fn = _exec_module(art.code)["run_pipeline"]
+        bad_in = pl.from_pandas(leads_bad_cast) if target == "polars" else leads_bad_cast
+        tied_in = pl.from_pandas(leads_tied) if target == "polars" else leads_tied
+        with pytest.raises(AssertionError, match="new-null"):
+            fn(bad_in)
+        with pytest.raises(AssertionError, match="tie"):
+            fn(tied_in)

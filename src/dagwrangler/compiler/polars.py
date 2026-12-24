@@ -9,15 +9,22 @@ from dagwrangler.compiler.base import (
     join_expansion_bound,
     join_orphan_left_bound,
 )
+from dagwrangler.compiler.expr import compile_expr_polars, parse_expr_ast
 from dagwrangler.spec import (
+    CastNode,
+    DeriveNode,
+    FillNaNode,
     FilterCondition,
     FilterNode,
     GroupByNode,
     JoinNode,
     PipelineSpec,
     PivotNode,
+    RegexNode,
     SelectNode,
     SourceNode,
+    UnpivotNode,
+    WindowNode,
 )
 
 
@@ -68,12 +75,24 @@ def compile_polars(
             )
         elif isinstance(node, PivotNode):
             lines.extend(_emit_pivot_step(node, include_assertions=include_assertions))
+        elif isinstance(node, UnpivotNode):
+            lines.extend(_emit_unpivot_step(node))
         elif isinstance(node, SelectNode):
             lines.extend(_emit_select_step(node))
         elif isinstance(node, FilterNode):
             lines.extend(_emit_filter_step(node, include_assertions=include_assertions))
         elif isinstance(node, GroupByNode):
             lines.extend(_emit_groupby_step(node))
+        elif isinstance(node, CastNode):
+            lines.extend(_emit_cast_step(node, include_assertions=include_assertions))
+        elif isinstance(node, FillNaNode):
+            lines.extend(_emit_fillna_step(node, include_assertions=include_assertions))
+        elif isinstance(node, RegexNode):
+            lines.extend(_emit_regex_step(node, include_assertions=include_assertions))
+        elif isinstance(node, DeriveNode):
+            lines.extend(_emit_derive_step(node))
+        elif isinstance(node, WindowNode):
+            lines.extend(_emit_window_step(node, include_assertions=include_assertions))
         lines.append("")
 
     source_nodes = spec.source_nodes()
@@ -114,7 +133,6 @@ def _emit_join_step(
         f'    """Join step `{node.id}` ({node.how})."""',
     ]
 
-    # Rename colliding left columns explicitly when schema metadata is available.
     if schemas and node.left in schemas and node.right in schemas:
         same_keys = node.left_on == node.right_on
         key_set = set(node.right_on) if same_keys else set()
@@ -126,7 +144,6 @@ def _emit_join_step(
         }
         if left_renames:
             lines.append(f"    left = left.rename({left_renames!r})")
-            # If right collision renaming differs, handle right suffix below.
             right_renames = {
                 c: f"{c}{right_suffix}"
                 for c in schemas[node.right]
@@ -229,6 +246,20 @@ def _emit_pivot_step(node: PivotNode, *, include_assertions: bool) -> list[str]:
     return lines
 
 
+def _emit_unpivot_step(node: UnpivotNode) -> list[str]:
+    sort_cols = [*node.id_vars, node.var_name]
+    return [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """Unpivot step `{node.id}`."""',
+        "    return df.unpivot(",
+        f"        on={node.value_vars!r},",
+        f"        index={node.id_vars!r},",
+        f"        variable_name={node.var_name!r},",
+        f"        value_name={node.value_name!r},",
+        f"    ).sort({sort_cols!r}, nulls_last=True)",
+    ]
+
+
 def _emit_select_step(node: SelectNode) -> list[str]:
     lines = [
         f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
@@ -277,11 +308,266 @@ def _emit_groupby_step(node: GroupByNode) -> list[str]:
         f"        {_render_polars_agg(agg.column, agg.agg, agg.alias)},"
         for agg in node.aggregations
     ]
-    lines = [
+    return [
         f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
         f'    """GroupBy step `{node.id}`."""',
         f"    return df.group_by({node.by!r}).agg(",
         *agg_exprs,
         f"    ).sort({node.by!r}, nulls_last=True)",
     ]
+
+
+def _emit_cast_step(node: CastNode, *, include_assertions: bool) -> list[str]:
+    out_col = node.output_column or node.column
+    new_null_bound = (
+        effective_upper_bound(
+            node,
+            "cast_new_nulls",
+            fail_threshold=node.audit.max_new_null_fail,
+            warn_threshold=node.audit.max_new_null_warn,
+        )
+        if include_assertions
+        else None
+    )
+    trunc_bound = (
+        effective_upper_bound(
+            node,
+            "cast_truncation",
+            fail_threshold=node.audit.max_truncation_fail,
+            warn_threshold=node.audit.max_truncation_warn,
+        )
+        if include_assertions and node.target_type == "int64"
+        else None
+    )
+    lines = [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """Cast step `{node.id}` ({node.column} -> {node.target_type})."""',
+        f"    src = pl.col({node.column!r})",
+        f"    non_null_count = df.filter(pl.col({node.column!r}).is_not_null()).height",
+    ]
+    if node.target_type == "float64":
+        lines.append(
+            f"    result = df.with_columns(src.cast(pl.Float64, strict=False).alias({out_col!r}))"
+        )
+    elif node.target_type == "int64":
+        lines.append(
+            "    num_col = df.select("
+            "src.cast(pl.Float64, strict=False).alias('_dw_num')).to_series()"
+        )
+        lines.append(
+            "    result = df.with_columns("
+            "src.cast(pl.Float64, strict=False).cast(pl.Int64, strict=False)"
+            f".alias({out_col!r}))"
+        )
+    elif node.target_type == "string":
+        lines.append(
+            f"    result = df.with_columns(src.cast(pl.Utf8, strict=False).alias({out_col!r}))"
+        )
+    else:
+        lines.append(
+            "    norm = src.cast(pl.Utf8, strict=False).str.strip_chars().str.to_lowercase()"
+        )
+        lines.append(
+            "    cast_expr = pl.when(norm.is_in(['true', '1', 'yes'])).then(True)"
+            ".when(norm.is_in(['false', '0', 'no'])).then(False).otherwise(None)"
+        )
+        lines.append(f"    result = df.with_columns(cast_expr.alias({out_col!r}))")
+
+    if new_null_bound is not None:
+        lines.append(
+            f"    new_nulls = result.filter("
+            f"pl.col({node.column!r}).is_not_null() & pl.col({out_col!r}).is_null()).height"
+        )
+        lines.append(
+            "    new_null_ratio = new_nulls / non_null_count if non_null_count > 0 else 0.0"
+        )
+        lines.append(
+            f"    assert new_null_ratio <= {new_null_bound!r}, ("
+            f'f"Cast new-null ratio {{new_null_ratio:.4f}} exceeds {new_null_bound!r}"'
+            ")"
+        )
+    if trunc_bound is not None:
+        lines.append(
+            "    trunc_count = int(((num_col.is_not_null()) & ((num_col % 1) != 0)).sum())"
+        )
+        lines.append(
+            "    trunc_ratio = trunc_count / non_null_count if non_null_count > 0 else 0.0"
+        )
+        lines.append(
+            f"    assert trunc_ratio <= {trunc_bound!r}, ("
+            f'f"Cast truncation ratio {{trunc_ratio:.4f}} exceeds {trunc_bound!r}"'
+            ")"
+        )
+    lines.append("    return result")
+    return lines
+
+
+def _emit_fillna_step(node: FillNaNode, *, include_assertions: bool) -> list[str]:
+    fill_bound = (
+        effective_upper_bound(
+            node,
+            "fillna_imputation_ratio",
+            fail_threshold=node.audit.max_fill_ratio_fail,
+            warn_threshold=node.audit.max_fill_ratio_warn,
+        )
+        if include_assertions
+        else None
+    )
+    lines = [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """FillNA step `{node.id}` ({node.strategy})."""',
+    ]
+    if fill_bound is not None:
+        lines.append(
+            f"    fill_ratio = df[{node.column!r}].is_null().sum() / df.height "
+            "if df.height > 0 else 0.0"
+        )
+        lines.append(
+            f"    assert fill_ratio <= {fill_bound!r}, ("
+            f'f"FillNA imputation ratio {{fill_ratio:.4f}} exceeds {fill_bound!r}"'
+            ")"
+        )
+    if node.strategy == "zero":
+        lines.append("    fill_value = 0.0")
+    elif node.strategy == "constant":
+        lines.append(f"    fill_value = {node.value!r}")
+    elif node.strategy == "mean":
+        lines.append(f"    fill_value = df[{node.column!r}].mean()")
+    elif node.strategy == "median":
+        lines.append(f"    fill_value = df[{node.column!r}].median()")
+    else:
+        lines.append(f"    modes = df[{node.column!r}].drop_nulls().mode().sort()")
+        lines.append("    fill_value = modes[0] if modes.len() > 0 else None")
+    lines.append(
+        f"    return df.with_columns("
+        f"pl.col({node.column!r}).fill_null(fill_value).alias({node.column!r}))"
+    )
+    return lines
+
+
+def _emit_regex_step(node: RegexNode, *, include_assertions: bool) -> list[str]:
+    out_col = node.output_column or node.column
+    non_match_bound = (
+        effective_upper_bound(
+            node,
+            "regex_non_match_ratio",
+            fail_threshold=node.audit.max_non_match_fail,
+            warn_threshold=node.audit.max_non_match_warn,
+        )
+        if include_assertions
+        else None
+    )
+    lines = [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """Regex step `{node.id}` ({node.mode})."""',
+        f"    src = pl.col({node.column!r}).cast(pl.Utf8)",
+        f"    non_null_count = df.filter(pl.col({node.column!r}).is_not_null()).height",
+    ]
+    if node.mode == "extract":
+        lines.append(
+            f"    result = df.with_columns("
+            f"src.str.extract({node.pattern!r}, {node.group}).alias({out_col!r}))"
+        )
+        lines.append(
+            f"    matched_count = result.filter("
+            f"pl.col({node.column!r}).is_not_null() & pl.col({out_col!r}).is_not_null()).height"
+        )
+    else:
+        lines.append(
+            f"    matched_count = df.filter("
+            f"pl.col({node.column!r}).is_not_null() & src.str.contains({node.pattern!r})).height"
+        )
+        lines.append(
+            f"    result = df.with_columns("
+            f"src.str.replace_all({node.pattern!r}, {node.replacement!r}).alias({out_col!r}))"
+        )
+    if non_match_bound is not None:
+        lines.append(
+            "    unmatched_ratio = (non_null_count - matched_count) / non_null_count "
+            "if non_null_count > 0 else 0.0"
+        )
+        lines.append(
+            f"    assert unmatched_ratio <= {non_match_bound!r}, ("
+            f'f"Regex non-match ratio {{unmatched_ratio:.4f}} exceeds {non_match_bound!r}"'
+            ")"
+        )
+    if node.mode == "extract" and node.audit.fail_on_all_null and include_assertions:
+        lines.append(
+            "    assert not (non_null_count > 0 and matched_count == 0), "
+            '"Regex produced an all-null output column"'
+        )
+    lines.append("    return result")
+    return lines
+
+
+def _emit_derive_step(node: DeriveNode) -> list[str]:
+    ast = parse_expr_ast(node.expression)
+    rendered = compile_expr_polars(ast)
+    return [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """Derive step `{node.id}` ({node.output_column})."""',
+        f"    return df.with_columns(({rendered}).alias({node.output_column!r}))",
+    ]
+
+
+def _emit_window_step(node: WindowNode, *, include_assertions: bool) -> list[str]:
+    tie_bound = (
+        effective_upper_bound(
+            node,
+            "window_order_ties",
+            fail_threshold=node.audit.max_tie_row_ratio_fail,
+            warn_threshold=node.audit.max_tie_row_ratio_warn,
+        )
+        if include_assertions
+        else None
+    )
+    sort_cols = [*node.partition_by, *node.order_by]
+    desc_flags = [False] * len(node.partition_by) + [node.descending] * len(node.order_by)
+    has_part = bool(node.partition_by)
+    key_cols = [*node.partition_by, *node.order_by]
+
+    lines = [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """Window step `{node.id}` ({node.func})."""',
+        f"    result = df.sort({sort_cols!r}, descending={desc_flags!r}, "
+        "nulls_last=True, maintain_order=True)",
+    ]
+    if tie_bound is not None:
+        lines.append(f"    tie_counts = result.group_by({key_cols!r}).len()")
+        lines.append('    tied_rows = int(tie_counts.filter(pl.col("len") > 1)["len"].sum())')
+        lines.append("    tie_ratio = tied_rows / result.height if result.height > 0 else 0.0")
+        lines.append(
+            f"    assert tie_ratio <= {tie_bound!r}, ("
+            f'f"Window tie ratio {{tie_ratio:.4f}} exceeds {tie_bound!r}"'
+            ")"
+        )
+
+    over_clause = f".over({node.partition_by!r})" if has_part else ""
+    if node.func == "row_number":
+        expr = f"pl.int_range(1, pl.len() + 1){over_clause}"
+    elif node.func in ("rank", "dense_rank"):
+        method = "min" if node.func == "rank" else "dense"
+        if len(node.order_by) == 1:
+            rank_target = f"pl.col({node.order_by[0]!r})"
+        else:
+            rank_target = f"pl.struct({node.order_by!r})"
+        expr = (
+            f"{rank_target}.rank({method!r}, descending={node.descending!r})"
+            f"{over_clause}.cast(pl.Int64)"
+        )
+    elif node.func in ("lag", "lead"):
+        assert node.column is not None
+        shift_amt = node.offset if node.func == "lag" else -node.offset
+        expr = f"pl.col({node.column!r}).shift({shift_amt}){over_clause}"
+    elif node.func == "cumsum":
+        assert node.column is not None
+        expr = f"pl.col({node.column!r}).cum_sum(){over_clause}"
+    else:
+        assert node.column is not None
+        expr = (
+            f"pl.col({node.column!r}).{node.func}"
+            f"(window_size={node.window_size}, min_samples=1){over_clause}"
+        )
+
+    lines.append(f"    return result.with_columns(({expr}).alias({node.output_column!r}))")
     return lines

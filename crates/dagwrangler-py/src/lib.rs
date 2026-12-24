@@ -3,7 +3,15 @@
 use dagwrangler_core::audit::{
     audit_join as core_audit_join, audit_pivot as core_audit_pivot, JoinHow,
 };
+use dagwrangler_core::cleaning::{
+    execute_cast as core_execute_cast, execute_derive as core_execute_derive,
+    execute_fillna as core_execute_fillna, execute_regex as core_execute_regex,
+    execute_unpivot as core_execute_unpivot, execute_window as core_execute_window, WindowSpec,
+};
 use dagwrangler_core::error::CoreError;
+use dagwrangler_core::expr::{
+    parse_expression as core_parse_expression, validate_expression as core_validate_expression,
+};
 use dagwrangler_core::ops::{
     concat_table_batches, execute_filter as core_execute_filter,
     execute_groupby as core_execute_groupby, execute_join as core_execute_join,
@@ -39,6 +47,27 @@ fn summarize_table(table: PyTable) -> PyResult<(usize, usize, Vec<String>)> {
     let (batches, schema) = table.into_inner();
     let summary = dagwrangler_core::summarize_batches(schema.as_ref(), &batches);
     Ok((summary.num_rows, summary.num_columns, summary.column_names))
+}
+
+#[pyfunction]
+fn validate_expression<'py>(
+    py: Python<'py>,
+    expression: &str,
+    available_columns: Vec<String>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = core_validate_expression(expression, &available_columns);
+    let out = PyDict::new(py);
+    out.set_item("valid", res.valid)?;
+    out.set_item("referenced_columns", res.referenced_columns)?;
+    out.set_item("ast_json", res.ast_json)?;
+    out.set_item("error", res.error)?;
+    Ok(out)
+}
+
+#[pyfunction]
+fn parse_expression_json(expression: &str) -> PyResult<String> {
+    let expr = core_parse_expression(expression).map_err(to_py_err)?;
+    serde_json::to_string(&expr).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
 #[pyfunction]
@@ -148,6 +177,21 @@ fn execute_pivot<'py>(
 }
 
 #[pyfunction]
+fn execute_unpivot<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    id_vars: Vec<String>,
+    value_vars: Vec<String>,
+    var_name: &str,
+    value_name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let batch = table_to_batch(table)?;
+    let out = core_execute_unpivot(&batch, &id_vars, &value_vars, var_name, value_name)
+        .map_err(to_py_err)?;
+    batch_to_pyarrow(py, out)
+}
+
+#[pyfunction]
 fn execute_select<'py>(
     py: Python<'py>,
     table: PyTable,
@@ -197,16 +241,151 @@ fn execute_groupby<'py>(
     batch_to_pyarrow(py, grouped)
 }
 
+#[pyfunction]
+#[pyo3(signature = (table, column, target_type, output_column=None))]
+fn execute_cast<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    column: &str,
+    target_type: &str,
+    output_column: Option<&str>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let batch = table_to_batch(table)?;
+    let (out_batch, metrics) =
+        core_execute_cast(&batch, column, target_type, output_column).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("input_rows", metrics.input_rows)?;
+    out.set_item("non_null_input_count", metrics.non_null_input_count)?;
+    out.set_item("new_null_count", metrics.new_null_count)?;
+    out.set_item("new_null_ratio", metrics.new_null_ratio)?;
+    out.set_item("failed_samples", metrics.failed_samples)?;
+    out.set_item("truncated_count", metrics.truncated_count)?;
+    out.set_item("truncated_ratio", metrics.truncated_ratio)?;
+    out.set_item("truncated_samples", metrics.truncated_samples)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (table, column, strategy, value_json=None))]
+fn execute_fillna<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    column: &str,
+    strategy: &str,
+    value_json: Option<&str>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let batch = table_to_batch(table)?;
+    let parsed_val: Option<serde_json::Value> = match value_json {
+        Some(raw) => {
+            Some(serde_json::from_str(raw).map_err(|err| PyValueError::new_err(err.to_string()))?)
+        }
+        None => None,
+    };
+    let (out_batch, metrics) =
+        core_execute_fillna(&batch, column, strategy, parsed_val.as_ref()).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("input_rows", metrics.input_rows)?;
+    out.set_item("filled_count", metrics.filled_count)?;
+    out.set_item("fill_ratio", metrics.fill_ratio)?;
+    out.set_item("fill_value_display", metrics.fill_value_display)?;
+    out.set_item("mean_before", metrics.mean_before)?;
+    out.set_item("mean_after", metrics.mean_after)?;
+    out.set_item("std_before", metrics.std_before)?;
+    out.set_item("std_after", metrics.std_after)?;
+    out.set_item("std_shift_ratio", metrics.std_shift_ratio)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (table, column, mode, pattern, replacement="", group=1, output_column=None))]
+fn execute_regex<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    column: &str,
+    mode: &str,
+    pattern: &str,
+    replacement: &str,
+    group: usize,
+    output_column: Option<&str>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let batch = table_to_batch(table)?;
+    let (out_batch, metrics) = core_execute_regex(
+        &batch,
+        column,
+        mode,
+        pattern,
+        replacement,
+        group,
+        output_column,
+    )
+    .map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("input_rows", metrics.input_rows)?;
+    out.set_item("non_null_input_count", metrics.non_null_input_count)?;
+    out.set_item("matched_count", metrics.matched_count)?;
+    out.set_item("unmatched_count", metrics.unmatched_count)?;
+    out.set_item("non_match_ratio", metrics.non_match_ratio)?;
+    out.set_item("all_null_output", metrics.all_null_output)?;
+    out.set_item("unmatched_samples", metrics.unmatched_samples)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
+#[pyfunction]
+fn execute_derive<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    output_column: &str,
+    expression: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let batch = table_to_batch(table)?;
+    let (out_batch, metrics) =
+        core_execute_derive(&batch, output_column, expression).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("input_rows", metrics.input_rows)?;
+    out.set_item("null_count", metrics.null_count)?;
+    out.set_item("null_ratio", metrics.null_ratio)?;
+    out.set_item("referenced_columns", metrics.referenced_columns)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
+#[pyfunction]
+fn execute_window<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    spec_json: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let batch = table_to_batch(table)?;
+    let spec: WindowSpec =
+        serde_json::from_str(spec_json).map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let (out_batch, metrics) = core_execute_window(&batch, &spec).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("input_rows", metrics.input_rows)?;
+    out.set_item("tie_group_count", metrics.tie_group_count)?;
+    out.set_item("tied_row_count", metrics.tied_row_count)?;
+    out.set_item("tie_row_ratio", metrics.tie_row_ratio)?;
+    out.set_item("tie_samples", metrics.tie_samples)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
     m.add_function(wrap_pyfunction!(summarize_table, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_expression, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_expression_json, m)?)?;
     m.add_function(wrap_pyfunction!(audit_join, m)?)?;
     m.add_function(wrap_pyfunction!(execute_join, m)?)?;
     m.add_function(wrap_pyfunction!(audit_pivot, m)?)?;
     m.add_function(wrap_pyfunction!(execute_pivot, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_unpivot, m)?)?;
     m.add_function(wrap_pyfunction!(execute_select, m)?)?;
     m.add_function(wrap_pyfunction!(execute_filter, m)?)?;
     m.add_function(wrap_pyfunction!(execute_groupby, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_cast, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_fillna, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_regex, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_derive, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_window, m)?)?;
     Ok(())
 }
