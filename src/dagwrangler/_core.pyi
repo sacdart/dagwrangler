@@ -5,6 +5,11 @@ from typing import Any
 
 def core_version() -> str: ...
 def summarize_table(table: Any) -> tuple[int, int, list[str]]: ...
+def profile_table(
+    table: Any,
+    max_bins: int = 12,
+    top_k: int = 5,
+) -> list[dict[str, Any]]: ...
 def validate_expression(
     expression: str,
     available_columns: list[str],

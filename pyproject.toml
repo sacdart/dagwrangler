@@ -18,6 +18,9 @@ dependencies = [
     "traitlets>=5.14",
 ]
 
+[project.scripts]
+dagwrangler = "dagwrangler.cli:main"
+
 [project.optional-dependencies]
 targets = [
     "duckdb>=1.2",

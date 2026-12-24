@@ -6,6 +6,7 @@ pub mod error;
 pub mod expr;
 pub mod key;
 pub mod ops;
+pub mod profile;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -492,5 +493,104 @@ mod tests {
         )
         .expect("unpivot");
         assert_eq!(unpivoted.num_rows(), 8);
+    }
+
+    #[test]
+    fn profiles_numeric_categorical_bool_and_empty_batches() {
+        use crate::profile::profile_batch;
+        use arrow_array::BooleanArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("amount", DataType::Float64, true),
+            Field::new("constant", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("active", DataType::Boolean, true),
+            Field::new("all_null", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![
+                    Some(10.0),
+                    Some(20.0),
+                    Some(30.0),
+                    Some(40.0),
+                    None,
+                    Some(f64::NAN),
+                ])),
+                Arc::new(Int64Array::from(vec![7, 7, 7, 7, 7, 7])),
+                Arc::new(StringArray::from(vec![
+                    Some("US"),
+                    Some("US"),
+                    Some("EU"),
+                    Some("APAC"),
+                    Some("US"),
+                    None,
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(false),
+                ])),
+                Arc::new(Float64Array::from(vec![None, None, None, None, None, None])),
+            ],
+        )
+        .expect("valid profile batch");
+
+        let profiles = profile_batch(&batch, 4, 2).expect("profile");
+        assert_eq!(profiles.len(), 5);
+
+        let amount = &profiles[0];
+        assert_eq!(amount.name, "amount");
+        assert_eq!(amount.dtype, "float64");
+        assert_eq!(amount.kind, "numeric");
+        assert_eq!(amount.total_rows, 6);
+        assert_eq!(amount.null_count, 2);
+        assert_eq!(amount.distinct_count, 4);
+        assert_eq!(amount.min, Some(10.0));
+        assert_eq!(amount.max, Some(40.0));
+        assert!((amount.mean.unwrap() - 25.0).abs() < 1e-9);
+        assert!((amount.median.unwrap() - 25.0).abs() < 1e-9);
+        let expected_std = (125.0_f64).sqrt();
+        assert!((amount.std.unwrap() - expected_std).abs() < 1e-9);
+        let hist_total: usize = amount.histogram.iter().map(|b| b.count).sum();
+        assert_eq!(hist_total, 4);
+
+        let constant = &profiles[1];
+        assert_eq!(constant.histogram.len(), 1);
+        assert_eq!(constant.histogram[0].count, 6);
+        assert_eq!(constant.std, Some(0.0));
+
+        let region = &profiles[2];
+        assert_eq!(region.kind, "string");
+        assert_eq!(region.null_count, 1);
+        assert_eq!(region.distinct_count, 3);
+        assert_eq!(region.top_values.len(), 2);
+        assert_eq!(region.top_values[0].value, "US");
+        assert_eq!(region.top_values[0].count, 3);
+        assert_eq!(region.top_values[1].value, "APAC");
+        assert_eq!(region.top_values[1].count, 1);
+
+        let active = &profiles[3];
+        assert_eq!(active.kind, "bool");
+        assert_eq!(active.dtype, "bool");
+        assert_eq!(active.top_values[0].value, "true");
+        assert_eq!(active.top_values[0].count, 3);
+
+        let all_null = &profiles[4];
+        assert_eq!(all_null.null_count, 6);
+        assert_eq!(all_null.distinct_count, 0);
+        assert_eq!(all_null.mean, None);
+        assert!(all_null.histogram.is_empty());
+
+        let empty = RecordBatch::new_empty(schema);
+        let empty_profiles = profile_batch(&empty, 8, 5).expect("empty profile");
+        assert_eq!(empty_profiles.len(), 5);
+        assert_eq!(empty_profiles[0].total_rows, 0);
+        assert_eq!(empty_profiles[0].null_ratio, 0.0);
+        assert!(empty_profiles[0].histogram.is_empty());
     }
 }
