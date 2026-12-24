@@ -1,0 +1,6 @@
+"""Type stubs for the compiled Rust extension module `dagwrangler._core`."""
+
+from typing import Any
+
+def core_version() -> str: ...
+def summarize_table(table: Any) -> tuple[int, int, list[str]]: ...

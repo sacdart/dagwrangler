@@ -1,25 +1,27 @@
 [build-system]
-requires = ["hatchling>=1.25"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "dagwrangler"
 version = "0.1.0"
-description = "Audited, reproducible DAG data wrangling in notebooks that compiles to clean, Git-reviewable pandas code."
+description = "Audited, Rust/Arrow-powered DAG data wrangling in notebooks that compiles to clean pandas, polars, and DuckDB code."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "anywidget>=0.9",
     "pandas>=2.2",
+    "pyarrow>=17.0",
     "pydantic>=2.9",
     "pyyaml>=6.0",
     "traitlets>=5.14",
 ]
 
 [project.optional-dependencies]
-io = [
-    "pyarrow>=17.0",
+targets = [
+    "duckdb>=1.2",
+    "polars>=1.20",
 ]
 notebook = [
     "ipykernel>=6.29",
@@ -28,21 +30,35 @@ notebook = [
 
 [dependency-groups]
 dev = [
+    "duckdb>=1.2",
     "ipython>=8.0",
+    "maturin>=1.7,<2.0",
     "mypy>=1.13",
     "pandas-stubs>=2.2",
-    "pyarrow>=17.0",
+    "polars>=1.20",
     "pytest>=8.3",
     "pytest-cov>=6.0",
     "ruff>=0.8",
     "types-PyYAML>=6.0",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/dagwrangler"]
-artifacts = [
-    "src/dagwrangler/static/widget.js",
-    "src/dagwrangler/static/widget.css",
+[tool.maturin]
+manifest-path = "crates/dagwrangler-py/Cargo.toml"
+python-source = "src"
+module-name = "dagwrangler._core"
+features = ["extension-module"]
+include = [
+    { path = "src/dagwrangler/static/widget.js", format = "wheel" },
+    { path = "src/dagwrangler/static/widget.css", format = "wheel" },
+]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "crates/**/Cargo.toml" },
+    { file = "crates/**/*.rs" },
 ]
 
 [tool.ruff]
@@ -62,6 +78,8 @@ warn_unreachable = true
 module = [
     "anywidget",
     "anywidget.*",
+    "pyarrow",
+    "pyarrow.*",
     "traitlets",
     "traitlets.*",
 ]

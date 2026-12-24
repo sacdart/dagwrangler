@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/dagwrangler-core",
+    "crates/dagwrangler-py",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-cast = "60"
+arrow-schema = "60"
+arrow-select = "60"
+pyo3 = "0.30"
+pyo3-arrow = "0.21"
+rayon = "1.12"
+thiserror = "2"

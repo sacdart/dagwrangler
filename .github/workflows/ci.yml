@@ -12,6 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -29,6 +35,18 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
+      - name: Rust format check
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy (core)
+        run: cargo clippy -p dagwrangler-core --all-targets -- -D warnings
+
+      - name: Rust clippy (python bindings)
+        run: cargo clippy -p dagwrangler-py --lib --features extension-module -- -D warnings
+
+      - name: Rust core tests
+        run: cargo test -p dagwrangler-core
+
       - name: Install frontend dependencies
         run: pnpm --dir frontend install --frozen-lockfile
 
@@ -41,7 +59,7 @@ jobs:
       - name: Build widget frontend assets
         run: pnpm --dir frontend build
 
-      - name: Sync Python dependencies
+      - name: Sync Python dependencies and compile Rust extension
         run: uv sync --frozen
 
       - name: Ruff lint
