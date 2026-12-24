@@ -1,8 +1,21 @@
 export type TargetName = "pandas" | "polars" | "duckdb-sql" | "duckdb-py";
+export type BackendPreference = "auto" | "rust" | "duckdb";
+export type ResolvedBackend = "rust" | "duckdb";
+export type SamplingStrategy = "full" | "head" | "semi_join";
 export type AuditStatus = "pass" | "warn" | "fail" | "signed_off";
 export type ThemeMode = "auto" | "light" | "dark";
 export type CenterView = "grid" | "diagram";
 export type InspectorTab = "audit" | "summary";
+
+export interface SourceSamplingSummary {
+  source_id: string;
+  strategy: SamplingStrategy;
+  raw_rows: number;
+  sampled_rows: number;
+  aligned_with: string | null;
+  matched_rows: number | null;
+  unmatched_retained: number | null;
+}
 
 export interface HistogramBin {
   start: number;
@@ -125,7 +138,10 @@ export interface WorkbenchState {
   spec_yaml: string;
   selected_node_id: string;
   active_target: TargetName;
+  backend?: ResolvedBackend;
+  requested_backend?: BackendPreference;
   sampled: boolean;
+  sampling_summary?: Record<string, SourceSamplingSummary>;
   is_verified: boolean;
   elapsed_ms: number;
   summary_counts: SummaryCounts;
@@ -161,6 +177,7 @@ export type WorkbenchAction =
   | { type: "select_node"; node_id: string; page?: number; page_size?: number }
   | { type: "set_page"; page: number; page_size?: number }
   | { type: "set_target"; target: TargetName }
+  | { type: "set_backend"; backend: BackendPreference }
   | { type: "preview_step"; node: Record<string, unknown> }
   | { type: "discard_preview" }
   | { type: "apply_step"; node: Record<string, unknown> }

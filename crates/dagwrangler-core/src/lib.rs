@@ -8,6 +8,7 @@ pub mod key;
 pub mod ops;
 pub mod profile;
 pub mod relational;
+pub mod sampling;
 pub mod temporal;
 
 use arrow_array::RecordBatch;

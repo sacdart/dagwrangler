@@ -17,6 +17,8 @@ from dagwrangler.audit.models import (
     AuditStatus,
     NodeAuditReport,
     PipelineAuditReport,
+    SamplingStrategy,
+    SourceSamplingSummary,
 )
 
 __all__ = [
@@ -24,6 +26,8 @@ __all__ = [
     "AuditStatus",
     "NodeAuditReport",
     "PipelineAuditReport",
+    "SamplingStrategy",
+    "SourceSamplingSummary",
     "apply_signoff",
     "evaluate_cast_audit",
     "evaluate_deduplicate_audit",

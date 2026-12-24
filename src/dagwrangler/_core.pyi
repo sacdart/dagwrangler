@@ -113,3 +113,11 @@ def execute_sort(
     descending: list[bool],
     nulls_last: bool = True,
 ) -> Any: ...
+def filter_by_key_set(
+    target: Any,
+    key_source: Any,
+    target_key_cols: list[str],
+    source_key_cols: list[str],
+    unmatched_sample_rows: int = 200,
+    max_rows: int | None = None,
+) -> tuple[Any, dict[str, Any]]: ...

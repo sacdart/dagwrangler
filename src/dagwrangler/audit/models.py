@@ -8,6 +8,31 @@ from typing import Any, Literal
 from dagwrangler.spec.models import AuditSignOff
 
 AuditStatus = Literal["pass", "warn", "fail", "signed_off"]
+SamplingStrategy = Literal["full", "head", "semi_join"]
+
+
+@dataclass(frozen=True)
+class SourceSamplingSummary:
+    """Provenance metadata describing how a source table was sampled."""
+
+    source_id: str
+    strategy: SamplingStrategy
+    raw_rows: int
+    sampled_rows: int
+    aligned_with: str | None = None
+    matched_rows: int | None = None
+    unmatched_retained: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_id": self.source_id,
+            "strategy": self.strategy,
+            "raw_rows": self.raw_rows,
+            "sampled_rows": self.sampled_rows,
+            "aligned_with": self.aligned_with,
+            "matched_rows": self.matched_rows,
+            "unmatched_retained": self.unmatched_retained,
+        }
 
 
 @dataclass(frozen=True)
@@ -54,6 +79,8 @@ class PipelineAuditReport:
     spec_hash: str
     sampled: bool
     node_reports: list[NodeAuditReport] = field(default_factory=list)
+    sampling_summary: dict[str, SourceSamplingSummary] = field(default_factory=dict)
+    backend: str = "rust"
 
     @property
     def status(self) -> AuditStatus:

@@ -12,6 +12,7 @@ import traitlets
 
 from dagwrangler.audit import PipelineAuditReport
 from dagwrangler.compiler import TargetName
+from dagwrangler.engine.backends import BackendPreference
 from dagwrangler.engine.interop import TableInput
 from dagwrangler.spec import PipelineSpec
 from dagwrangler.widget.session import OutputFormat, WorkbenchSession
@@ -68,6 +69,8 @@ class DAGWranglerWidget(anywidget.AnyWidget):
                 "spec_hash": state["spec_hash"],
                 "sampled": state["sampled"],
                 "is_verified": state["is_verified"],
+                "backend": state.get("backend", "rust"),
+                "sampling_summary": state.get("sampling_summary", {}),
                 "summary_counts": state["summary_counts"],
             },
             allow_nan=False,
@@ -163,6 +166,7 @@ def open(  # noqa: A001
     sample_threshold: int | None = 500_000,
     sample_size: int = 100_000,
     default_target: TargetName = "pandas",
+    backend: BackendPreference = "auto",
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
@@ -179,6 +183,7 @@ def open(  # noqa: A001
     sample_threshold: int | None = 500_000,
     sample_size: int = 100_000,
     default_target: TargetName = "pandas",
+    backend: BackendPreference = "auto",
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
@@ -194,6 +199,7 @@ def open(  # noqa: A001
     sample_threshold: int | None = 500_000,
     sample_size: int = 100_000,
     default_target: TargetName = "pandas",
+    backend: BackendPreference = "auto",
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
@@ -206,6 +212,7 @@ def open(  # noqa: A001
         sample_threshold=sample_threshold,
         sample_size=sample_size,
         default_target=default_target,
+        backend=backend,
     )
     if mode == "browser":
         from dagwrangler.server import BrowserWorkbench

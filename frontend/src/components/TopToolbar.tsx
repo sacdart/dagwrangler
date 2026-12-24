@@ -14,7 +14,12 @@ import {
   XCircle,
 } from "lucide-react";
 
-import type { CenterView, ThemeMode, WorkbenchState } from "../types/workbench";
+import type {
+  BackendPreference,
+  CenterView,
+  ThemeMode,
+  WorkbenchState,
+} from "../types/workbench";
 import { formatCompactNumber } from "../utils/format";
 
 export interface TopToolbarProps {
@@ -27,6 +32,7 @@ export interface TopToolbarProps {
   rightOpen: boolean;
   onToggleLeft: () => void;
   onToggleRight: () => void;
+  onChangeBackend: (backend: BackendPreference) => void;
   onRunFullAudit: () => void;
   onSaveSpec: () => void;
   onExportCode: () => void;
@@ -43,6 +49,7 @@ export function TopToolbar({
   rightOpen,
   onToggleLeft,
   onToggleRight,
+  onChangeBackend,
   onRunFullAudit,
   onSaveSpec,
   onExportCode,
@@ -53,6 +60,30 @@ export function TopToolbar({
     : `${state.pipeline_name}.yaml`;
 
   const ThemeIcon = themeMode === "light" ? Sun : themeMode === "dark" ? Moon : Monitor;
+  const activeEngineLabel = state.backend === "duckdb" ? "DuckDB" : "Rust/Arrow";
+  const samplingEntries = state.sampling_summary
+    ? Object.values(state.sampling_summary)
+    : [];
+  const samplingTooltip =
+    samplingEntries.length > 0
+      ? samplingEntries
+          .map((s) => {
+            const counts = `${formatCompactNumber(s.sampled_rows)}/${formatCompactNumber(s.raw_rows)}`;
+            return s.aligned_with
+              ? `${s.source_id}: ${s.strategy} (${counts}, aligned with ${s.aligned_with})`
+              : `${s.source_id}: ${s.strategy} (${counts})`;
+          })
+          .join(" · ")
+      : "Preview is running on sampled rows; click to run mandatory full audit";
+  const samplingChipText =
+    samplingEntries.length > 0
+      ? samplingEntries
+          .map(
+            (s) =>
+              `${s.source_id}: ${s.strategy} ${formatCompactNumber(s.sampled_rows)}/${formatCompactNumber(s.raw_rows)}`,
+          )
+          .join(" · ")
+      : null;
 
   return (
     <header className="dw-toolbar" data-testid="dw-toolbar">
@@ -98,22 +129,45 @@ export function TopToolbar({
       </nav>
 
       <div className="dw-toolbar__group dw-toolbar__actions">
-        <span className="dw-runtime-pill" title="Rust/Arrow execution stats">
-          Rust/Arrow · {formatCompactNumber(state.grid.total_rows)} rows ·{" "}
+        <span className="dw-runtime-pill" title="Active execution engine stats">
+          {activeEngineLabel} · {formatCompactNumber(state.grid.total_rows)} rows ·{" "}
           {state.elapsed_ms.toFixed(state.elapsed_ms < 10 ? 1 : 0)}ms
         </span>
+        <select
+          className="dw-backend-select"
+          aria-label="Execution backend"
+          value={state.requested_backend ?? "auto"}
+          onChange={(e) => onChangeBackend(e.target.value as BackendPreference)}
+          disabled={busy}
+          title="Select execution backend (auto routes large tables to DuckDB)"
+        >
+          <option value="auto">Auto</option>
+          <option value="rust">Rust</option>
+          <option value="duckdb">DuckDB</option>
+        </select>
 
         {state.sampled && (
-          <button
-            type="button"
-            className="dw-badge dw-badge--sampled"
-            onClick={onRunFullAudit}
-            disabled={busy}
-            title="Preview is running on sampled rows; click to run mandatory full audit"
-          >
-            <ShieldAlert size={12} aria-hidden="true" />
-            Sampled · Run Full Audit
-          </button>
+          <div className="dw-sampled-group">
+            <button
+              type="button"
+              className="dw-badge dw-badge--sampled"
+              onClick={onRunFullAudit}
+              disabled={busy}
+              title={samplingTooltip}
+            >
+              <ShieldAlert size={12} aria-hidden="true" />
+              Sampled · Run Full Audit
+            </button>
+            {samplingChipText && (
+              <span
+                className="dw-sampling-chip"
+                data-testid="dw-sampling-summary"
+                title={samplingTooltip}
+              >
+                {samplingChipText}
+              </span>
+            )}
+          </div>
         )}
 
         <div className="dw-counts" aria-label="Audit gate summary">

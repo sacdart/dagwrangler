@@ -1,8 +1,15 @@
 """dagwrangler: audited, Rust/Arrow-powered DAG data wrangling for notebooks."""
 
 from dagwrangler._core import core_version, validate_expression
+from dagwrangler.audit import SourceSamplingSummary
 from dagwrangler.compiler import compile_pipeline, verify_sync
-from dagwrangler.engine import ExecutionResult, profile_table, run_pipeline
+from dagwrangler.engine import (
+    DuckDBBackend,
+    ExecutionResult,
+    RustArrowBackend,
+    profile_table,
+    run_pipeline,
+)
 from dagwrangler.guard import (
     AuditGateError,
     GuardReport,
@@ -26,9 +33,12 @@ __all__ = [
     "AuditGateError",
     "BrowserWorkbench",
     "DAGWranglerWidget",
+    "DuckDBBackend",
     "ExecutionResult",
     "GuardReport",
     "PipelineSpec",
+    "RustArrowBackend",
+    "SourceSamplingSummary",
     "WorkbenchSession",
     "__version__",
     "audit_cast",

@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 from dagwrangler import _core
 from dagwrangler.audit import AuditFinding, NodeAuditReport, PipelineAuditReport
 from dagwrangler.compiler import TargetName, UnverifiedPipelineError, compile_pipeline
+from dagwrangler.engine.backends import BackendPreference
 from dagwrangler.engine.interop import TableInput, profile_table, to_pyarrow_table
 from dagwrangler.engine.runner import ExecutionResult, run_pipeline
 from dagwrangler.spec import (
@@ -33,6 +34,7 @@ from dagwrangler.spec import (
 from dagwrangler.spec.io import spec_to_yaml
 
 VALID_TARGETS: tuple[TargetName, ...] = ("pandas", "polars", "duckdb-sql", "duckdb-py")
+VALID_BACKENDS: tuple[BackendPreference, ...] = ("auto", "rust", "duckdb")
 OutputFormat = Literal["pandas", "polars", "arrow"]
 _NODE_ADAPTER: TypeAdapter[PipelineNode] = TypeAdapter(PipelineNode)
 _IDENT_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_]+")
@@ -221,6 +223,7 @@ class WorkbenchSession:
         sample_threshold: int | None = 500_000,
         sample_size: int = 100_000,
         default_target: TargetName = "pandas",
+        backend: BackendPreference = "auto",
     ) -> None:
         if not sources:
             msg = "WorkbenchSession requires at least one source table"
@@ -231,6 +234,7 @@ class WorkbenchSession:
         }
         self._sample_threshold = sample_threshold
         self._sample_size = sample_size
+        self._backend: BackendPreference = backend
         self._spec_path: Path | None = None
 
         if isinstance(spec, PipelineSpec):
@@ -266,6 +270,7 @@ class WorkbenchSession:
             sample_threshold=self._sample_threshold,
             sample_size=self._sample_size,
             force_full=force_full,
+            backend=self._backend,
         )
         elapsed_ms = (perf_counter() - t0) * 1000.0
         return result, elapsed_ms
@@ -455,7 +460,13 @@ class WorkbenchSession:
             "spec_yaml": spec_to_yaml(self._spec),
             "selected_node_id": active_node_id,
             "active_target": self._active_target,
+            "backend": active_result.audit_report.backend,
+            "requested_backend": self._backend,
             "sampled": active_result.audit_report.sampled,
+            "sampling_summary": {
+                src_id: summary.to_dict()
+                for src_id, summary in active_result.audit_report.sampling_summary.items()
+            },
             "is_verified": self._result.audit_report.is_verified and self._preview is None,
             "elapsed_ms": round(active_elapsed, 2),
             "summary_counts": counts,
@@ -522,6 +533,21 @@ class WorkbenchSession:
                     raise ValueError(msg)
                 self._active_target = raw_target
                 return {"ok": True, "state": self.snapshot()}
+
+            if kind == "set_backend":
+                raw_backend = str(action.get("backend", ""))
+                if raw_backend not in VALID_BACKENDS:
+                    msg = f"Unsupported backend {raw_backend!r}"
+                    raise ValueError(msg)
+                self._backend = raw_backend
+                self._preview = None
+                self._result, self._elapsed_ms = self._execute(self._spec, force_full=False)
+                return {
+                    "ok": True,
+                    "state": self.snapshot(
+                        notice=f"Switched execution backend to {self._result.audit_report.backend}"
+                    ),
+                }
 
             if kind == "discard_preview":
                 self._preview = None
