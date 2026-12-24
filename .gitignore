@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Frontend & Widget Build Artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+src/dagwrangler/static/widget.js
+src/dagwrangler/static/widget.css
+src/dagwrangler/static/*.map
+.DS_Store

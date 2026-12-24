@@ -1,0 +1,3 @@
+{
+  "install": "uv sync --frozen && pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build"
+}
