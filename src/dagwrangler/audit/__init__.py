@@ -1,6 +1,25 @@
-"""Tiered Pass/Warn/Fail audit gates and sign-off records.
+"""Tiered Pass/Warn/Fail/Signed-Off audit gates and drift-invalidated sign-off records."""
 
-Checks every DAG step for silent data bugs including row-expansion ratios, orphan keys,
-duplicate-key aggregations, column collisions, and operator-specific quality regressions,
-requiring explicit acknowledgement before marking warned steps verified.
-"""
+from dagwrangler.audit.gates import (
+    apply_signoff,
+    evaluate_filter_audit,
+    evaluate_join_audit,
+    evaluate_pivot_audit,
+)
+from dagwrangler.audit.models import (
+    AuditFinding,
+    AuditStatus,
+    NodeAuditReport,
+    PipelineAuditReport,
+)
+
+__all__ = [
+    "AuditFinding",
+    "AuditStatus",
+    "NodeAuditReport",
+    "PipelineAuditReport",
+    "apply_signoff",
+    "evaluate_filter_audit",
+    "evaluate_join_audit",
+    "evaluate_pivot_audit",
+]
