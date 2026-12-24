@@ -14,6 +14,7 @@ from dagwrangler.compiler.base import (
 from dagwrangler.compiler.expr import compile_expr_duckdb, parse_expr_ast
 from dagwrangler.spec import (
     CastNode,
+    DeduplicateNode,
     DeriveNode,
     FillNaNode,
     FilterCondition,
@@ -24,7 +25,9 @@ from dagwrangler.spec import (
     PivotNode,
     RegexNode,
     SelectNode,
+    SortNode,
     SourceNode,
+    UnionNode,
     UnpivotNode,
     WindowNode,
 )
@@ -151,6 +154,10 @@ def _render_cast_expr(node: CastNode) -> str:
         return f"TRY_CAST(TRUNC(TRY_CAST({qc} AS DOUBLE)) AS BIGINT)"
     if node.target_type == "string":
         return f"CAST({qc} AS VARCHAR)"
+    if node.target_type == "date":
+        return f"TRY_CAST({qc} AS DATE)"
+    if node.target_type == "timestamp":
+        return f"TRY_CAST({qc} AS TIMESTAMP)"
     return (
         f"CASE WHEN LOWER(TRIM(CAST({qc} AS VARCHAR))) IN ('true', '1', 'yes') THEN TRUE "
         f"WHEN LOWER(TRIM(CAST({qc} AS VARCHAR))) IN ('false', '0', 'no') THEN FALSE "
@@ -171,6 +178,9 @@ def _render_node_sql(
         | RegexNode
         | DeriveNode
         | WindowNode
+        | UnionNode
+        | DeduplicateNode
+        | SortNode
     ),
     schemas: dict[str, list[str]] | None,
 ) -> str:
@@ -269,6 +279,41 @@ def _render_node_sql(
         expr_sql = compile_expr_duckdb(ast)
         return _replace_or_append_select(node.input, node.output_column, expr_sql, schemas)
 
+    if isinstance(node, UnionNode):
+        if node.mode == "strict":
+            return " UNION ALL ".join(f"SELECT * FROM {_quote_ident(t)}" for t in node.tables)
+        return " UNION ALL BY NAME ".join(f"SELECT * FROM {_quote_ident(t)}" for t in node.tables)
+
+    if isinstance(node, DeduplicateNode):
+        q_in = _quote_ident(node.input)
+        subset_sql = ", ".join(_quote_ident(c) for c in node.subset)
+        if node.order_by:
+            dir_kw = "DESC" if node.descending else "ASC"
+            ord_terms = ", ".join(f"{_quote_ident(c)} {dir_kw} NULLS LAST" for c in node.order_by)
+            win_order = f"{ord_terms}, _dw_orig_idx ASC"
+            final_order = f"{ord_terms}, _dw_orig_idx ASC"
+        else:
+            win_order = "_dw_orig_idx ASC"
+            final_order = "_dw_orig_idx ASC"
+        cond = "_dw_rn = 1" if node.keep == "first" else "_dw_rn = _dw_cnt"
+        return (
+            "SELECT * EXCLUDE (_dw_orig_idx, _dw_rn, _dw_cnt) FROM ("
+            "SELECT *, "
+            f"ROW_NUMBER() OVER (PARTITION BY {subset_sql} ORDER BY {win_order}) AS _dw_rn, "
+            f"COUNT(*) OVER (PARTITION BY {subset_sql}) AS _dw_cnt "
+            f"FROM (SELECT *, ROW_NUMBER() OVER () AS _dw_orig_idx FROM {q_in})"
+            f") WHERE {cond} ORDER BY {final_order}"
+        )
+
+    if isinstance(node, SortNode):
+        q_in = _quote_ident(node.input)
+        null_kw = "NULLS LAST" if node.nulls_last else "NULLS FIRST"
+        terms = ", ".join(
+            f"{_quote_ident(col)} {'DESC' if desc else 'ASC'} {null_kw}"
+            for col, desc in zip(node.by, node.descending_flags, strict=True)
+        )
+        return f"SELECT * FROM {q_in} ORDER BY {terms}"
+
     # WindowNode
     q_in = _quote_ident(node.input)
     part_clause = (
@@ -353,6 +398,13 @@ def compile_duckdb_sql(
         if node.id == spec.output and isinstance(node, (PivotNode, GroupByNode)):
             sort_cols = node.index if isinstance(node, PivotNode) else node.by
             order_terms = ", ".join(f"{_quote_ident(c)} NULLS LAST" for c in sort_cols)
+            final_order_by = f" ORDER BY {order_terms}"
+        elif node.id == spec.output and isinstance(node, SortNode):
+            null_kw = "NULLS LAST" if node.nulls_last else "NULLS FIRST"
+            order_terms = ", ".join(
+                f"{_quote_ident(c)} {'DESC' if d else 'ASC'} {null_kw}"
+                for c, d in zip(node.by, node.descending_flags, strict=True)
+            )
             final_order_by = f" ORDER BY {order_terms}"
 
     header = "\n".join(
@@ -617,12 +669,39 @@ def compile_duckdb_py(
                     f'f"Window tie ratio {{tie_ratio:.4f}} exceeds {tie_bound!r}"'
                     ")"
                 )
+        elif isinstance(node, DeduplicateNode):
+            drop_bound = effective_upper_bound(
+                node,
+                "dedup_drop_ratio",
+                fail_threshold=node.audit.max_drop_ratio_fail,
+                warn_threshold=node.audit.max_drop_ratio_warn,
+            )
+            if drop_bound is not None:
+                q_in = _quote_ident(node.input)
+                q_out = _quote_ident(node.id)
+                q_dedup = f"SELECT (SELECT COUNT(*) FROM {q_in}), (SELECT COUNT(*) FROM {q_out})"
+                lines.append(f"        in_rows, out_rows = con.execute({q_dedup!r}).fetchall()[0]")
+                lines.append(
+                    "        drop_ratio = (in_rows - out_rows) / in_rows if in_rows > 0 else 0.0"
+                )
+                lines.append(
+                    f"        assert drop_ratio <= {drop_bound!r}, ("
+                    f'f"Deduplicate drop ratio {{drop_ratio:.4f}} exceeds {drop_bound!r}"'
+                    ")"
+                )
 
     final_sql = f"SELECT * FROM {_quote_ident(spec.output)}"
     out_node = spec.node_map()[spec.output]
     if isinstance(out_node, (PivotNode, GroupByNode)):
         sort_cols = out_node.index if isinstance(out_node, PivotNode) else out_node.by
         order_terms = ", ".join(f"{_quote_ident(c)} NULLS LAST" for c in sort_cols)
+        final_sql += f" ORDER BY {order_terms}"
+    elif isinstance(out_node, SortNode):
+        null_kw = "NULLS LAST" if out_node.nulls_last else "NULLS FIRST"
+        order_terms = ", ".join(
+            f"{_quote_ident(c)} {'DESC' if d else 'ASC'} {null_kw}"
+            for c, d in zip(out_node.by, out_node.descending_flags, strict=True)
+        )
         final_sql += f" ORDER BY {order_terms}"
 
     lines.append(f"        return con.sql({final_sql!r}).arrow().read_all()")

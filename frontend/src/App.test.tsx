@@ -13,6 +13,9 @@ describe("Data Wrangler 3-column workbench", () => {
     expect(screen.getByText("dagwrangler")).toBeInTheDocument();
     expect(screen.getByText(/Sampled · Run Full Audit/)).toBeInTheDocument();
     expect(screen.getByText("OPERATIONS")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Union" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deduplicate" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sort" })).toBeInTheDocument();
     expect(screen.getByText("CLEANING STEPS")).toBeInTheDocument();
     expect(screen.getByTestId("dw-data-grid")).toBeInTheDocument();
     expect(screen.getByTestId("dw-code-drawer")).toBeInTheDocument();

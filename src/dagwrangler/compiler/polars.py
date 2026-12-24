@@ -12,6 +12,7 @@ from dagwrangler.compiler.base import (
 from dagwrangler.compiler.expr import compile_expr_polars, parse_expr_ast
 from dagwrangler.spec import (
     CastNode,
+    DeduplicateNode,
     DeriveNode,
     FillNaNode,
     FilterCondition,
@@ -22,7 +23,9 @@ from dagwrangler.spec import (
     PivotNode,
     RegexNode,
     SelectNode,
+    SortNode,
     SourceNode,
+    UnionNode,
     UnpivotNode,
     WindowNode,
 )
@@ -93,6 +96,12 @@ def compile_polars(
             lines.extend(_emit_derive_step(node))
         elif isinstance(node, WindowNode):
             lines.extend(_emit_window_step(node, include_assertions=include_assertions))
+        elif isinstance(node, UnionNode):
+            lines.extend(_emit_union_step(node))
+        elif isinstance(node, DeduplicateNode):
+            lines.extend(_emit_deduplicate_step(node, include_assertions=include_assertions))
+        elif isinstance(node, SortNode):
+            lines.extend(_emit_sort_step(node))
         lines.append("")
 
     source_nodes = spec.source_nodes()
@@ -272,8 +281,35 @@ def _emit_select_step(node: SelectNode) -> list[str]:
     return lines
 
 
+def _is_iso_temporal_str(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    import re
+
+    return bool(
+        re.match(r"^\d{4}-\d{2}-\d{2}$", value.strip())
+        or re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", value.strip())
+    )
+
+
 def _emit_filter_step(node: FilterNode, *, include_assertions: bool) -> list[str]:
-    exprs = [_render_polars_filter(cond) for cond in node.conditions]
+    setup_lines: list[str] = []
+    exprs: list[str] = []
+    for idx, cond in enumerate(node.conditions):
+        if cond.op in ("==", "!=", ">", ">=", "<", "<=") and _is_iso_temporal_str(cond.value):
+            var = f"_v_{idx}"
+            col_dt = f"df.schema[{cond.column!r}]"
+            setup_lines.append(
+                f"    {var} = ("
+                f"pl.lit({cond.value!r}).str.to_date(strict=False) "
+                f"if {col_dt} == pl.Date "
+                f"else pl.lit({cond.value!r}).str.to_datetime(strict=False) "
+                f"if isinstance({col_dt}, pl.Datetime) "
+                f"else pl.lit({cond.value!r}))"
+            )
+            exprs.append(f"(pl.col({cond.column!r}) {cond.op} {var})")
+        else:
+            exprs.append(_render_polars_filter(cond))
     combined = " & ".join(exprs)
     drop_bound = (
         effective_upper_bound(
@@ -288,6 +324,7 @@ def _emit_filter_step(node: FilterNode, *, include_assertions: bool) -> list[str
     lines = [
         f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
         f'    """Filter step `{node.id}`."""',
+        *setup_lines,
         f"    result = df.filter({combined})",
     ]
     if drop_bound is not None:
@@ -363,6 +400,32 @@ def _emit_cast_step(node: CastNode, *, include_assertions: bool) -> list[str]:
         lines.append(
             f"    result = df.with_columns(src.cast(pl.Utf8, strict=False).alias({out_col!r}))"
         )
+    elif node.target_type == "date":
+        lines.append(f"    src_dtype = df.schema[{node.column!r}]")
+        lines.append("    if src_dtype == pl.Date:")
+        lines.append(f"        result = df.with_columns(src.alias({out_col!r}))")
+        lines.append("    elif isinstance(src_dtype, pl.Datetime):")
+        lines.append(f"        result = df.with_columns(src.dt.date().alias({out_col!r}))")
+        lines.append("    else:")
+        lines.append("        _s = src.cast(pl.Utf8, strict=False)")
+        lines.append(
+            "        _d = pl.coalesce(["
+            "_s.str.to_date(strict=False), "
+            "_s.str.to_datetime(strict=False).dt.date()])"
+        )
+        lines.append(f"        result = df.with_columns(_d.alias({out_col!r}))")
+    elif node.target_type == "timestamp":
+        lines.append(f"    src_dtype = df.schema[{node.column!r}]")
+        lines.append("    if isinstance(src_dtype, pl.Datetime):")
+        lines.append(f"        result = df.with_columns(src.alias({out_col!r}))")
+        lines.append("    elif src_dtype == pl.Date:")
+        lines.append(
+            "        result = df.with_columns("
+            f"src.cast(pl.Datetime, strict=False).alias({out_col!r}))"
+        )
+        lines.append("    else:")
+        lines.append("        _ts = src.cast(pl.Utf8, strict=False).str.to_datetime(strict=False)")
+        lines.append(f"        result = df.with_columns(_ts.alias({out_col!r}))")
     else:
         lines.append(
             "    norm = src.cast(pl.Utf8, strict=False).str.strip_chars().str.to_lowercase()"
@@ -571,3 +634,70 @@ def _emit_window_step(node: WindowNode, *, include_assertions: bool) -> list[str
 
     lines.append(f"    return result.with_columns(({expr}).alias({node.output_column!r}))")
     return lines
+
+
+def _emit_union_step(node: UnionNode) -> list[str]:
+    params = ", ".join(f"{name}: pl.DataFrame" for name in node.tables)
+    args_list = ", ".join(node.tables)
+    if node.mode == "strict":
+        return [
+            f"def step_{node.id}({params}) -> pl.DataFrame:",
+            f'    """Union step `{node.id}` (strict)."""',
+            f"    frames = [{args_list}]",
+            "    return pl.concat(frames, how='vertical_relaxed')",
+        ]
+    return [
+        f"def step_{node.id}({params}) -> pl.DataFrame:",
+        f'    """Union step `{node.id}` (diagonal)."""',
+        f"    return pl.concat([{args_list}], how='diagonal_relaxed')",
+    ]
+
+
+def _emit_deduplicate_step(node: DeduplicateNode, *, include_assertions: bool) -> list[str]:
+    drop_bound = (
+        effective_upper_bound(
+            node,
+            "dedup_drop_ratio",
+            fail_threshold=node.audit.max_drop_ratio_fail,
+            warn_threshold=node.audit.max_drop_ratio_warn,
+        )
+        if include_assertions
+        else None
+    )
+    lines = [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """Deduplicate step `{node.id}` ({node.keep})."""',
+        "    input_rows = df.height",
+    ]
+    if node.order_by:
+        desc_flags = [node.descending] * len(node.order_by)
+        lines.append(
+            f"    ordered = df.sort({node.order_by!r}, descending={desc_flags!r}, "
+            "nulls_last=True, maintain_order=True)"
+        )
+    else:
+        lines.append("    ordered = df")
+    lines.append(
+        f"    result = ordered.unique(subset={node.subset!r}, "
+        f"keep={node.keep!r}, maintain_order=True)"
+    )
+    if drop_bound is not None:
+        lines.append(
+            "    drop_ratio = (input_rows - result.height) / input_rows if input_rows > 0 else 0.0"
+        )
+        lines.append(
+            f"    assert drop_ratio <= {drop_bound!r}, ("
+            f'f"Deduplicate drop ratio {{drop_ratio:.4f}} exceeds {drop_bound!r}"'
+            ")"
+        )
+    lines.append("    return result")
+    return lines
+
+
+def _emit_sort_step(node: SortNode) -> list[str]:
+    return [
+        f"def step_{node.id}(df: pl.DataFrame) -> pl.DataFrame:",
+        f'    """Sort step `{node.id}`."""',
+        f"    return df.sort({node.by!r}, descending={node.descending_flags!r}, "
+        f"nulls_last={node.nulls_last!r}, maintain_order=True)",
+    ]

@@ -19,7 +19,7 @@ export interface TopValueCount {
 export interface ColumnProfile {
   name: string;
   dtype: string;
-  kind: "numeric" | "string" | "bool" | "other";
+  kind: "numeric" | "string" | "bool" | "temporal" | "other";
   total_rows: number;
   null_count: number;
   null_ratio: number;
@@ -27,6 +27,8 @@ export interface ColumnProfile {
   distinct_ratio: number;
   min: number | null;
   max: number | null;
+  min_display?: string | null;
+  max_display?: string | null;
   mean: number | null;
   median: number | null;
   std: number | null;

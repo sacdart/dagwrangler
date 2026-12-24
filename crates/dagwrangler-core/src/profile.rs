@@ -14,8 +14,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::key::{extract_key_value, KeyValue};
+use crate::temporal::{format_date_days, format_timestamp_micros, MICROS_PER_DAY};
 
-/// Single equal-width numeric histogram bucket.
+/// Single equal-width numeric or temporal histogram bucket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistogramBin {
     pub start: f64,
@@ -44,6 +46,8 @@ pub struct ColumnProfile {
     pub distinct_ratio: f64,
     pub min: Option<f64>,
     pub max: Option<f64>,
+    pub min_display: Option<String>,
+    pub max_display: Option<String>,
     pub mean: Option<f64>,
     pub median: Option<f64>,
     pub std: Option<f64>,
@@ -85,6 +89,8 @@ fn friendly_dtype(dt: &DataType) -> String {
         DataType::Float32 => "float32".to_string(),
         DataType::Float64 => "float64".to_string(),
         DataType::Boolean => "bool".to_string(),
+        DataType::Date32 | DataType::Date64 => "date".to_string(),
+        DataType::Timestamp(_, _) => "timestamp".to_string(),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string".to_string(),
         DataType::Decimal128(p, s) => format!("decimal({p},{s})"),
         other => format!("{other}").to_lowercase(),
@@ -108,6 +114,13 @@ fn is_numeric_type(dt: &DataType) -> bool {
     )
 }
 
+fn is_temporal_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+    )
+}
+
 fn normalize_float_bits(value: f64) -> u64 {
     if value == 0.0 {
         0.0_f64.to_bits()
@@ -128,6 +141,10 @@ fn profile_column(
 
     if is_numeric_type(dt) {
         return profile_numeric_column(name, dtype, array, total_rows, max_bins);
+    }
+
+    if is_temporal_type(dt) {
+        return profile_temporal_column(name, dtype, array, total_rows, max_bins);
     }
 
     let kind = match dt {
@@ -172,6 +189,39 @@ fn extract_numeric_f64(array: &dyn Array, row: usize) -> Result<Option<f64>, Cor
     }
 }
 
+fn empty_profile(
+    name: &str,
+    dtype: String,
+    kind: &str,
+    total_rows: usize,
+    null_count: usize,
+) -> ColumnProfile {
+    let null_ratio = if total_rows == 0 {
+        0.0
+    } else {
+        null_count as f64 / total_rows as f64
+    };
+    ColumnProfile {
+        name: name.to_string(),
+        dtype,
+        kind: kind.to_string(),
+        total_rows,
+        null_count,
+        null_ratio,
+        distinct_count: 0,
+        distinct_ratio: 0.0,
+        min: None,
+        max: None,
+        min_display: None,
+        max_display: None,
+        mean: None,
+        median: None,
+        std: None,
+        histogram: Vec::new(),
+        top_values: Vec::new(),
+    }
+}
+
 fn profile_numeric_column(
     name: &str,
     dtype: String,
@@ -180,23 +230,7 @@ fn profile_numeric_column(
     max_bins: usize,
 ) -> Result<ColumnProfile, CoreError> {
     if total_rows == 0 {
-        return Ok(ColumnProfile {
-            name: name.to_string(),
-            dtype,
-            kind: "numeric".to_string(),
-            total_rows: 0,
-            null_count: 0,
-            null_ratio: 0.0,
-            distinct_count: 0,
-            distinct_ratio: 0.0,
-            min: None,
-            max: None,
-            mean: None,
-            median: None,
-            std: None,
-            histogram: Vec::new(),
-            top_values: Vec::new(),
-        });
+        return Ok(empty_profile(name, dtype, "numeric", 0, 0));
     }
 
     let mut values: Vec<f64> = Vec::with_capacity(total_rows);
@@ -215,29 +249,15 @@ fn profile_numeric_column(
         }
     }
 
+    if values.is_empty() {
+        return Ok(empty_profile(
+            name, dtype, "numeric", total_rows, null_count,
+        ));
+    }
+
     let null_ratio = null_count as f64 / total_rows as f64;
     let distinct_count = distinct.len();
     let distinct_ratio = distinct_count as f64 / total_rows as f64;
-
-    if values.is_empty() {
-        return Ok(ColumnProfile {
-            name: name.to_string(),
-            dtype,
-            kind: "numeric".to_string(),
-            total_rows,
-            null_count,
-            null_ratio,
-            distinct_count,
-            distinct_ratio,
-            min: None,
-            max: None,
-            mean: None,
-            median: None,
-            std: None,
-            histogram: Vec::new(),
-            top_values: Vec::new(),
-        });
-    }
 
     values.sort_by(f64::total_cmp);
     let count = values.len() as f64;
@@ -274,9 +294,94 @@ fn profile_numeric_column(
         distinct_ratio,
         min: Some(min),
         max: Some(max),
+        min_display: None,
+        max_display: None,
         mean: Some(mean),
         median: Some(median),
         std: Some(std),
+        histogram,
+        top_values: Vec::new(),
+    })
+}
+
+fn profile_temporal_column(
+    name: &str,
+    dtype: String,
+    array: &dyn Array,
+    total_rows: usize,
+    max_bins: usize,
+) -> Result<ColumnProfile, CoreError> {
+    if total_rows == 0 {
+        return Ok(empty_profile(name, dtype, "temporal", 0, 0));
+    }
+
+    let is_date = matches!(array.data_type(), DataType::Date32 | DataType::Date64);
+    let mut epoch_ms: Vec<f64> = Vec::with_capacity(total_rows);
+    let mut distinct: HashSet<KeyValue> = HashSet::new();
+    let mut null_count = 0usize;
+
+    for row in 0..total_rows {
+        let kv = extract_key_value(array, row)?;
+        match kv {
+            KeyValue::Date(d) => {
+                distinct.insert(kv);
+                epoch_ms.push((i64::from(d) * 86_400_000) as f64);
+            }
+            KeyValue::Timestamp(us) => {
+                distinct.insert(kv);
+                epoch_ms.push((us / 1_000) as f64);
+            }
+            _ => {
+                null_count += 1;
+            }
+        }
+    }
+
+    if epoch_ms.is_empty() {
+        return Ok(empty_profile(
+            name, dtype, "temporal", total_rows, null_count,
+        ));
+    }
+
+    epoch_ms.sort_by(f64::total_cmp);
+    let min_ms = epoch_ms[0];
+    let max_ms = epoch_ms[epoch_ms.len() - 1];
+    let histogram = build_histogram(&epoch_ms, min_ms, max_ms, max_bins);
+
+    let (min_display, max_display) = if is_date {
+        let min_d = (min_ms / 86_400_000.0).round() as i32;
+        let max_d = (max_ms / 86_400_000.0).round() as i32;
+        (Some(format_date_days(min_d)), Some(format_date_days(max_d)))
+    } else {
+        let min_us = (min_ms * 1_000.0).round() as i64;
+        let max_us = (max_ms * 1_000.0).round() as i64;
+        let _ = MICROS_PER_DAY;
+        (
+            Some(format_timestamp_micros(min_us)),
+            Some(format_timestamp_micros(max_us)),
+        )
+    };
+
+    let null_ratio = null_count as f64 / total_rows as f64;
+    let distinct_count = distinct.len();
+    let distinct_ratio = distinct_count as f64 / total_rows as f64;
+
+    Ok(ColumnProfile {
+        name: name.to_string(),
+        dtype,
+        kind: "temporal".to_string(),
+        total_rows,
+        null_count,
+        null_ratio,
+        distinct_count,
+        distinct_ratio,
+        min: Some(min_ms),
+        max: Some(max_ms),
+        min_display,
+        max_display,
+        mean: None,
+        median: None,
+        std: None,
         histogram,
         top_values: Vec::new(),
     })
@@ -347,23 +452,7 @@ fn profile_categorical_column(
     top_k: usize,
 ) -> Result<ColumnProfile, CoreError> {
     if total_rows == 0 {
-        return Ok(ColumnProfile {
-            name: name.to_string(),
-            dtype,
-            kind: kind.to_string(),
-            total_rows: 0,
-            null_count: 0,
-            null_ratio: 0.0,
-            distinct_count: 0,
-            distinct_ratio: 0.0,
-            min: None,
-            max: None,
-            mean: None,
-            median: None,
-            std: None,
-            histogram: Vec::new(),
-            top_values: Vec::new(),
-        });
+        return Ok(empty_profile(name, dtype, kind, 0, 0));
     }
 
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -406,6 +495,8 @@ fn profile_categorical_column(
         distinct_ratio,
         min: None,
         max: None,
+        min_display: None,
+        max_display: None,
         mean: None,
         median: None,
         std: None,

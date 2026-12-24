@@ -8,11 +8,13 @@ from dagwrangler.audit.models import AuditFinding, AuditStatus, NodeAuditReport
 from dagwrangler.spec.models import (
     AuditSignOff,
     CastNode,
+    DeduplicateNode,
     FillNaNode,
     FilterNode,
     JoinNode,
     PivotNode,
     RegexNode,
+    UnionNode,
     WindowNode,
 )
 
@@ -485,6 +487,129 @@ def evaluate_window_audit(
         node_id=node.id,
         op=node.op,
         findings=[finding],
+        metrics=metrics,
+        output_columns=output_columns or [],
+    )
+
+
+def evaluate_union_audit(
+    node: UnionNode,
+    metrics: dict[str, Any],
+    *,
+    output_columns: list[str] | None = None,
+) -> NodeAuditReport:
+    """Evaluate schema mismatch and dtype drift gates for a `UnionNode`."""
+    policy = node.audit
+    findings: list[AuditFinding] = []
+    missing = list(metrics.get("missing_columns", []))
+    mismatches = list(metrics.get("dtype_mismatches", []))
+
+    if missing and node.mode == "strict" and not policy.allow_schema_mismatch:
+        findings.append(
+            AuditFinding(
+                check="union_schema_mismatch",
+                status="fail",
+                message=(
+                    f"Strict union detected missing columns across inputs: {', '.join(missing)}"
+                ),
+                observed=float(len(missing)),
+                threshold=0.0,
+                samples=missing,
+            )
+        )
+    else:
+        findings.append(
+            AuditFinding(
+                check="union_schema_mismatch",
+                status="pass",
+                message="Union column schemas satisfied policy",
+                observed=float(len(missing)),
+                threshold=0.0,
+                samples=missing,
+            )
+        )
+
+    if mismatches and not policy.allow_dtype_drift:
+        drift_finding = apply_signoff(
+            AuditFinding(
+                check="union_dtype_drift",
+                status="warn",
+                message=(f"Union detected dtype drift across inputs: {'; '.join(mismatches[:5])}"),
+                observed=float(len(mismatches)),
+                threshold=0.0,
+                samples=mismatches,
+            ),
+            node.audit_signoffs,
+        )
+        findings.append(drift_finding)
+    else:
+        findings.append(
+            AuditFinding(
+                check="union_dtype_drift",
+                status="pass",
+                message="No disallowed dtype drift detected across union inputs",
+                observed=float(len(mismatches)),
+                threshold=0.0,
+            )
+        )
+
+    return NodeAuditReport(
+        node_id=node.id,
+        op=node.op,
+        findings=findings,
+        metrics=metrics,
+        output_columns=output_columns or [],
+    )
+
+
+def evaluate_deduplicate_audit(
+    node: DeduplicateNode,
+    metrics: dict[str, Any],
+    *,
+    output_columns: list[str] | None = None,
+) -> NodeAuditReport:
+    """Evaluate drop-ratio and non-deterministic tie gates for a `DeduplicateNode`."""
+    policy = node.audit
+    drop_ratio = float(metrics["drop_ratio"])
+    nondet_ratio = float(metrics["nondeterministic_ratio"])
+
+    drop_finding = apply_signoff(
+        _evaluate_upper_bound(
+            check="dedup_drop_ratio",
+            observed=drop_ratio,
+            warn_threshold=policy.max_drop_ratio_warn,
+            fail_threshold=policy.max_drop_ratio_fail,
+            pass_message=f"Deduplicate dropped {drop_ratio:.2%} of rows within bounds",
+            breach_message=(
+                f"Deduplicate dropped {metrics['dropped_rows']}/{metrics['input_rows']} "
+                f"rows ({drop_ratio:.2%})"
+            ),
+        ),
+        node.audit_signoffs,
+    )
+
+    tie_finding = apply_signoff(
+        _evaluate_upper_bound(
+            check="dedup_nondeterministic_ties",
+            observed=nondet_ratio,
+            warn_threshold=policy.max_nondeterministic_tie_warn,
+            fail_threshold=policy.max_nondeterministic_tie_fail,
+            pass_message="Deduplication winners are deterministic across tied rows",
+            breach_message=(
+                f"Non-deterministic deduplication ties: "
+                f"{metrics['nondeterministic_group_count']} group(s), "
+                f"{metrics['nondeterministic_row_count']}/{metrics['input_rows']} rows "
+                f"({nondet_ratio:.2%})"
+            ),
+            samples=list(metrics.get("conflict_samples", [])),
+        ),
+        node.audit_signoffs,
+    )
+
+    return NodeAuditReport(
+        node_id=node.id,
+        op=node.op,
+        findings=[drop_finding, tie_finding],
         metrics=metrics,
         output_columns=output_columns or [],
     )

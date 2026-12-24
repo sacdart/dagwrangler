@@ -16,6 +16,7 @@ arrow-array = { version = "60", features = ["ffi"] }
 arrow-cast = "60"
 arrow-schema = "60"
 arrow-select = "60"
+chrono = "0.4"
 pyo3 = "0.30"
 pyo3-arrow = "0.21"
 rayon = "1.12"

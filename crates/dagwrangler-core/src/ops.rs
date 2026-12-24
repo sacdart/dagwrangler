@@ -735,6 +735,37 @@ fn eval_row_cmp(array: &dyn Array, row: usize, op: &str, val: &Value) -> Result<
                 ))),
             }
         }
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
+            let target_str = val.as_str().ok_or_else(|| {
+                CoreError::InvalidArgument(format!(
+                    "temporal filter requires ISO string, got {val}"
+                ))
+            })?;
+            let cur = extract_key_value(array, row)?;
+            let target = if matches!(array.data_type(), DataType::Date32 | DataType::Date64) {
+                let days = crate::temporal::parse_date_str(target_str, None).ok_or_else(|| {
+                    CoreError::InvalidArgument(format!("invalid date literal '{target_str}'"))
+                })?;
+                crate::key::KeyValue::Date(days)
+            } else {
+                let us = crate::temporal::parse_timestamp_str(target_str).ok_or_else(|| {
+                    CoreError::InvalidArgument(format!("invalid timestamp literal '{target_str}'"))
+                })?;
+                crate::key::KeyValue::Timestamp(us)
+            };
+            let ord = cur.cmp(&target);
+            match op {
+                "==" => Ok(ord.is_eq()),
+                "!=" => Ok(ord.is_ne()),
+                ">" => Ok(ord.is_gt()),
+                ">=" => Ok(ord.is_ge()),
+                "<" => Ok(ord.is_lt()),
+                "<=" => Ok(ord.is_le()),
+                other => Err(CoreError::InvalidArgument(format!(
+                    "unsupported temporal filter operator: {other}"
+                ))),
+            }
+        }
         other => Err(CoreError::UnsupportedDataType(format!("{other:?}"))),
     }
 }

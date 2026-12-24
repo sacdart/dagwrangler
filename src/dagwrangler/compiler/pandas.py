@@ -12,6 +12,7 @@ from dagwrangler.compiler.base import (
 from dagwrangler.compiler.expr import compile_expr_pandas, parse_expr_ast
 from dagwrangler.spec import (
     CastNode,
+    DeduplicateNode,
     DeriveNode,
     FillNaNode,
     FilterCondition,
@@ -22,7 +23,9 @@ from dagwrangler.spec import (
     PivotNode,
     RegexNode,
     SelectNode,
+    SortNode,
     SourceNode,
+    UnionNode,
     UnpivotNode,
     WindowNode,
 )
@@ -93,6 +96,12 @@ def compile_pandas(
             lines.extend(_emit_derive_step(node))
         elif isinstance(node, WindowNode):
             lines.extend(_emit_window_step(node, include_assertions=include_assertions))
+        elif isinstance(node, UnionNode):
+            lines.extend(_emit_union_step(node))
+        elif isinstance(node, DeduplicateNode):
+            lines.extend(_emit_deduplicate_step(node, include_assertions=include_assertions))
+        elif isinstance(node, SortNode):
+            lines.extend(_emit_sort_step(node))
         lines.append("")
 
     source_nodes = spec.source_nodes()
@@ -328,6 +337,10 @@ def _emit_cast_step(node: CastNode, *, include_assertions: bool) -> list[str]:
         lines.append("    converted = pd.Series(np.trunc(num), index=result.index).astype('Int64')")
     elif node.target_type == "string":
         lines.append("    converted = src.astype('string')")
+    elif node.target_type == "date":
+        lines.append("    converted = pd.to_datetime(src, errors='coerce').dt.normalize()")
+    elif node.target_type == "timestamp":
+        lines.append("    converted = pd.to_datetime(src, errors='coerce')")
     else:
         lines.append("    norm = src.astype('string').str.strip().str.lower()")
         lines.append(
@@ -577,3 +590,77 @@ def _emit_window_step(node: WindowNode, *, include_assertions: bool) -> list[str
 
     lines.append("    return result")
     return lines
+
+
+def _emit_union_step(node: UnionNode) -> list[str]:
+    params = ", ".join(f"{name}: pd.DataFrame" for name in node.tables)
+    args_list = ", ".join(node.tables)
+    if node.mode == "strict":
+        return [
+            f"def step_{node.id}({params}) -> pd.DataFrame:",
+            f'    """Union step `{node.id}` (strict)."""',
+            f"    frames = [{args_list}]",
+            "    base_cols = list(frames[0].columns)",
+            "    for idx, frame in enumerate(frames[1:], start=1):",
+            "        assert set(frame.columns) == set(base_cols), (",
+            "            f'Strict union schema mismatch on input {idx}: '",
+            "            f'{list(frame.columns)} vs {base_cols}'",
+            "        )",
+            "    return pd.concat([f[base_cols] for f in frames], ignore_index=True)",
+        ]
+    return [
+        f"def step_{node.id}({params}) -> pd.DataFrame:",
+        f'    """Union step `{node.id}` (diagonal)."""',
+        f"    return pd.concat([{args_list}], ignore_index=True, sort=False)",
+    ]
+
+
+def _emit_deduplicate_step(node: DeduplicateNode, *, include_assertions: bool) -> list[str]:
+    drop_bound = (
+        effective_upper_bound(
+            node,
+            "dedup_drop_ratio",
+            fail_threshold=node.audit.max_drop_ratio_fail,
+            warn_threshold=node.audit.max_drop_ratio_warn,
+        )
+        if include_assertions
+        else None
+    )
+    lines = [
+        f"def step_{node.id}(df: pd.DataFrame) -> pd.DataFrame:",
+        f'    """Deduplicate step `{node.id}` ({node.keep})."""',
+        "    input_rows = len(df)",
+    ]
+    if node.order_by:
+        lines.append(
+            f"    ordered = df.sort_values(by={node.order_by!r}, "
+            f"ascending={not node.descending!r}, kind='mergesort', na_position='last')"
+        )
+    else:
+        lines.append("    ordered = df")
+    lines.append(
+        f"    result = ordered.drop_duplicates(subset={node.subset!r}, "
+        f"keep={node.keep!r}).reset_index(drop=True)"
+    )
+    if drop_bound is not None:
+        lines.append(
+            "    drop_ratio = (input_rows - len(result)) / input_rows if input_rows > 0 else 0.0"
+        )
+        lines.append(
+            f"    assert drop_ratio <= {drop_bound!r}, ("
+            f'f"Deduplicate drop ratio {{drop_ratio:.4f}} exceeds {drop_bound!r}"'
+            ")"
+        )
+    lines.append("    return result")
+    return lines
+
+
+def _emit_sort_step(node: SortNode) -> list[str]:
+    asc_flags = [not flag for flag in node.descending_flags]
+    na_pos = "last" if node.nulls_last else "first"
+    return [
+        f"def step_{node.id}(df: pd.DataFrame) -> pd.DataFrame:",
+        f'    """Sort step `{node.id}`."""',
+        f"    return df.sort_values(by={node.by!r}, ascending={asc_flags!r}, "
+        f"kind='mergesort', na_position={na_pos!r}).reset_index(drop=True)",
+    ]

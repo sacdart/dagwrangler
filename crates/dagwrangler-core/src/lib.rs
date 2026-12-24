@@ -7,6 +7,8 @@ pub mod expr;
 pub mod key;
 pub mod ops;
 pub mod profile;
+pub mod relational;
+pub mod temporal;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -592,5 +594,200 @@ mod tests {
         assert_eq!(empty_profiles[0].total_rows, 0);
         assert_eq!(empty_profiles[0].null_ratio, 0.0);
         assert!(empty_profiles[0].histogram.is_empty());
+    }
+
+    #[test]
+    fn supports_temporal_keys_profiling_casting_filter_and_date_expressions() {
+        use crate::cleaning::{execute_cast, execute_derive};
+        use crate::profile::profile_batch;
+        use arrow_array::{Array, Date32Array, TimestampMicrosecondArray};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("raw_date", DataType::Utf8, true),
+            Field::new("raw_ts", DataType::Utf8, true),
+            Field::new("end_date", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("2026-01-15"),
+                    Some("2026-02-20"),
+                    Some("bad-date"),
+                    Some("2026-04-05"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("2026-01-15 10:30:00"),
+                    Some("2026-02-20 14:45:00"),
+                    None,
+                    Some("2026-04-05 08:00:00"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("2026-01-20"),
+                    Some("2026-03-02"),
+                    Some("2026-04-01"),
+                    Some("2026-04-10"),
+                ])),
+            ],
+        )
+        .expect("valid temporal batch");
+
+        let (b1, cmetrics) =
+            execute_cast(&batch, "raw_date", "date", Some("order_date")).expect("cast date");
+        assert_eq!(cmetrics.new_null_count, 1);
+        assert_eq!(cmetrics.failed_samples, vec!["bad-date"]);
+
+        let (b2, tmetrics) =
+            execute_cast(&b1, "raw_ts", "timestamp", Some("order_ts")).expect("cast ts");
+        assert_eq!(tmetrics.new_null_count, 0);
+
+        let profiles = profile_batch(&b2, 4, 3).expect("profile temporal");
+        let date_prof = profiles.iter().find(|p| p.name == "order_date").unwrap();
+        assert_eq!(date_prof.kind, "temporal");
+        assert_eq!(date_prof.dtype, "date");
+        assert_eq!(date_prof.min_display.as_deref(), Some("2026-01-15"));
+        assert_eq!(date_prof.max_display.as_deref(), Some("2026-04-05"));
+        assert_eq!(
+            date_prof.histogram.iter().map(|b| b.count).sum::<usize>(),
+            3
+        );
+
+        let (filtered, _) = execute_filter(
+            &b2,
+            &[FilterConditionSpec {
+                column: "order_date".into(),
+                op: ">=".into(),
+                value: Some(json!("2026-02-01")),
+            }],
+        )
+        .expect("filter date");
+        assert_eq!(filtered.num_rows(), 2);
+
+        let (b3, _) = execute_derive(&b2, "month_start", r#"date_trunc(order_date, "month")"#)
+            .expect("trunc");
+        let month_col = b3
+            .column(b3.schema().index_of("month_start").unwrap())
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        assert!(month_col.is_null(2));
+        assert_eq!(
+            crate::temporal::format_date_days(month_col.value(0)),
+            "2026-01-01"
+        );
+
+        let (b4, _) =
+            execute_derive(&b3, "qtr", r#"date_part(order_ts, "quarter")"#).expect("part");
+        let qtr_col = b4
+            .column(b4.schema().index_of("qtr").unwrap())
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(qtr_col.value(0), 1);
+        assert_eq!(qtr_col.value(3), 2);
+
+        let (b5, _) = execute_derive(
+            &b4,
+            "days_to_end",
+            r#"date_diff(parse_date(end_date), order_date, "day")"#,
+        )
+        .expect("diff");
+        let diff_col = b5
+            .column(b5.schema().index_of("days_to_end").unwrap())
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(diff_col.value(0), 5);
+        assert_eq!(diff_col.value(1), 10);
+        assert!(diff_col.is_null(2));
+
+        let (b6, _) =
+            execute_derive(&b5, "ym", r#"format_date(order_date, "%Y/%m")"#).expect("format");
+        let ym_col = b6
+            .column(b6.schema().index_of("ym").unwrap())
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(ym_col.value(0), "2026/01");
+        assert!(b6
+            .column(b6.schema().index_of("order_ts").unwrap())
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .is_some());
+    }
+
+    #[test]
+    fn executes_union_deduplicate_and_sort_with_audits() {
+        use crate::relational::{execute_deduplicate, execute_sort, execute_union};
+        use arrow_array::Array;
+
+        let s1 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, true),
+        ]));
+        let b1 = RecordBatch::try_new(
+            s1,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![Some(10), None])),
+            ],
+        )
+        .unwrap();
+
+        let s2 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Float64, true),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        let b2 = RecordBatch::try_new(
+            s2,
+            vec![
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(Float64Array::from(vec![Some(2.5)])),
+                Arc::new(StringArray::from(vec![Some("extra")])),
+            ],
+        )
+        .unwrap();
+
+        let (merged, umetrics) = execute_union(&[b1, b2], "diagonal").expect("union");
+        assert_eq!(umetrics.output_rows, 3);
+        assert_eq!(umetrics.missing_columns, vec!["note"]);
+        assert_eq!(umetrics.dtype_mismatches.len(), 1);
+        assert_eq!(merged.num_columns(), 3);
+
+        let sorted =
+            execute_sort(&merged, &["val".into()], &[true], true).expect("sort desc nulls_last");
+        let val_col = sorted
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(val_col.value(0), 10.0);
+        assert_eq!(val_col.value(1), 2.5);
+        assert!(val_col.is_null(2));
+
+        let dschema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, false),
+        ]));
+        let dbatch = RecordBatch::try_new(
+            dschema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "b", "b"])),
+                Arc::new(Int64Array::from(vec![1, 1, 1, 2])),
+                Arc::new(StringArray::from(vec!["x", "y", "old", "new"])),
+            ],
+        )
+        .unwrap();
+        let (deduped, dmetrics) =
+            execute_deduplicate(&dbatch, &["k".into()], &["ts".into()], true, "first")
+                .expect("dedup");
+        assert_eq!(deduped.num_rows(), 2);
+        assert_eq!(dmetrics.dropped_rows, 2);
+        assert_eq!(dmetrics.duplicate_key_groups, 2);
+        assert_eq!(dmetrics.nondeterministic_group_count, 1);
+        assert_eq!(dmetrics.nondeterministic_row_count, 2);
+        assert!(!dmetrics.conflict_samples.is_empty());
     }
 }

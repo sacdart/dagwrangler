@@ -113,6 +113,46 @@ def compile_expr_pandas(ast: dict[str, Any], df_var: str = "df") -> str:
             )
         if name == "cast_str":
             return f"({rendered[0]}).astype('string')"
+        if name == "parse_date":
+            if len(args) == 2:
+                return (
+                    f"pd.to_datetime({rendered[0]}, format={rendered[1]}, errors='coerce')"
+                    ".dt.normalize()"
+                )
+            return f"pd.to_datetime({rendered[0]}, errors='coerce').dt.normalize()"
+        if name == "date_trunc":
+            unit = str(args[1]["value"]).lower()
+            dt_expr = f"pd.to_datetime({rendered[0]}, errors='coerce')"
+            if unit == "day":
+                return f"({dt_expr}).dt.floor('D')"
+            if unit == "week":
+                return (
+                    f"(({dt_expr}).dt.normalize() - "
+                    f"pd.to_timedelta(({dt_expr}).dt.dayofweek, unit='D'))"
+                )
+            period_map = {"month": "M", "quarter": "Q", "year": "Y"}
+            pcode = period_map[unit]
+            return f"({dt_expr}).dt.to_period('{pcode}').dt.to_timestamp()"
+        if name == "date_part":
+            part = str(args[1]["value"]).lower()
+            return f"pd.to_datetime({rendered[0]}, errors='coerce').dt.{part}.astype('Int64')"
+        if name == "date_diff":
+            unit = str(args[2]["value"]).lower()
+            end_dt = f"pd.to_datetime({rendered[0]}, errors='coerce')"
+            start_dt = f"pd.to_datetime({rendered[1]}, errors='coerce')"
+            if unit == "day":
+                return (
+                    f"(({end_dt}).dt.normalize() - ({start_dt}).dt.normalize()).dt.days"
+                    ".astype('Int64')"
+                )
+            div_map = {"hour": 3600, "minute": 60, "second": 1}
+            divisor = div_map[unit]
+            return (
+                f"pd.Series(np.trunc(({end_dt} - {start_dt}).dt.total_seconds() / {divisor}), "
+                f"index={df_var}.index).astype('Int64')"
+            )
+        if name == "format_date":
+            return f"pd.to_datetime({rendered[0]}, errors='coerce').dt.strftime({rendered[1]})"
 
     msg = f"Unsupported expression node for pandas: {ast!r}"
     raise ValueError(msg)
@@ -190,6 +230,40 @@ def compile_expr_polars(ast: dict[str, Any]) -> str:
             return f"({rendered[0]}).cast(pl.Float64, strict=False).cast(pl.Int64, strict=False)"
         if name == "cast_str":
             return f"({rendered[0]}).cast(pl.Utf8, strict=False)"
+        if name == "parse_date":
+            if len(args) == 2:
+                fmt = str(args[1]["value"])
+                return f"({rendered[0]}).cast(pl.Utf8).str.to_date({fmt!r}, strict=False)"
+            return f"({rendered[0]}).cast(pl.Utf8).str.to_date(strict=False)"
+        if name == "date_trunc":
+            unit = str(args[1]["value"]).lower()
+            pl_unit = {"day": "1d", "week": "1w", "month": "1mo", "quarter": "1q", "year": "1y"}[
+                unit
+            ]
+            return (
+                f"({rendered[0]}).cast(pl.Datetime, strict=False)"
+                f".dt.truncate({pl_unit!r}).cast(pl.Date)"
+            )
+        if name == "date_part":
+            part = str(args[1]["value"]).lower()
+            return f"({rendered[0]}).cast(pl.Datetime, strict=False).dt.{part}().cast(pl.Int64)"
+        if name == "date_diff":
+            unit = str(args[2]["value"]).lower()
+            if unit == "day":
+                return (
+                    f"(({rendered[0]}).cast(pl.Date, strict=False) - "
+                    f"({rendered[1]}).cast(pl.Date, strict=False)).dt.total_days().cast(pl.Int64)"
+                )
+            method = {"hour": "total_hours", "minute": "total_minutes", "second": "total_seconds"}[
+                unit
+            ]
+            return (
+                f"(({rendered[0]}).cast(pl.Datetime, strict=False) - "
+                f"({rendered[1]}).cast(pl.Datetime, strict=False)).dt.{method}().cast(pl.Int64)"
+            )
+        if name == "format_date":
+            fmt = str(args[1]["value"])
+            return f"({rendered[0]}).cast(pl.Datetime, strict=False).dt.strftime({fmt!r})"
 
     msg = f"Unsupported expression node for polars: {ast!r}"
     raise ValueError(msg)
@@ -280,6 +354,30 @@ def compile_expr_duckdb(ast: dict[str, Any]) -> str:
             return f"TRY_CAST(TRUNC(TRY_CAST({rendered[0]} AS DOUBLE)) AS BIGINT)"
         if name == "cast_str":
             return f"CAST({rendered[0]} AS VARCHAR)"
+        if name == "parse_date":
+            if len(args) == 2:
+                return f"CAST(TRY_STRPTIME(CAST({rendered[0]} AS VARCHAR), {rendered[1]}) AS DATE)"
+            return f"TRY_CAST({rendered[0]} AS DATE)"
+        if name == "date_trunc":
+            unit = str(args[1]["value"]).lower()
+            return f"CAST(DATE_TRUNC('{unit}', TRY_CAST({rendered[0]} AS TIMESTAMP)) AS DATE)"
+        if name == "date_part":
+            part = str(args[1]["value"]).lower()
+            return f"CAST(DATE_PART('{part}', TRY_CAST({rendered[0]} AS TIMESTAMP)) AS BIGINT)"
+        if name == "date_diff":
+            unit = str(args[2]["value"]).lower()
+            if unit == "day":
+                return (
+                    f"CAST(DATEDIFF('day', TRY_CAST({rendered[1]} AS DATE), "
+                    f"TRY_CAST({rendered[0]} AS DATE)) AS BIGINT)"
+                )
+            divisor = {"hour": 3600, "minute": 60, "second": 1}[unit]
+            return (
+                f"CAST(TRUNC(EPOCH(TRY_CAST({rendered[0]} AS TIMESTAMP) - "
+                f"TRY_CAST({rendered[1]} AS TIMESTAMP)) / {divisor}) AS BIGINT)"
+            )
+        if name == "format_date":
+            return f"STRFTIME(TRY_CAST({rendered[0]} AS TIMESTAMP), {rendered[1]})"
 
     msg = f"Unsupported expression node for DuckDB: {ast!r}"
     raise ValueError(msg)

@@ -1,12 +1,15 @@
 import {
   Activity,
+  ArrowUpDown,
   Calculator,
   CheckCircle2,
   Columns3,
+  CopyX,
   Eraser,
   Filter,
   GitMerge,
   Layers,
+  ListPlus,
   Regex,
   Repeat,
   Search,
@@ -28,8 +31,11 @@ import { statusLabel } from "../utils/format";
 
 type TransformOp =
   | "join"
+  | "union"
   | "pivot"
   | "unpivot"
+  | "deduplicate"
+  | "sort"
   | "filter"
   | "select"
   | "groupby"
@@ -48,8 +54,11 @@ interface OpCatalogItem {
 
 const OP_CATALOG: OpCatalogItem[] = [
   { op: "join", label: "Join", description: "Multi-table merge with orphan checks", Icon: GitMerge },
+  { op: "union", label: "Union", description: "Stack tables with schema & dtype drift audit", Icon: ListPlus },
   { op: "pivot", label: "Pivot", description: "Long-to-wide reshape & cell audit", Icon: TableProperties },
   { op: "unpivot", label: "Unpivot", description: "Wide-to-long melt transform", Icon: Repeat },
+  { op: "deduplicate", label: "Deduplicate", description: "Remove duplicates & audit tie conflicts", Icon: CopyX },
+  { op: "sort", label: "Sort", description: "Deterministic sort with NULL ordering", Icon: ArrowUpDown },
   { op: "filter", label: "Filter", description: "Filter rows & monitor drop ratio", Icon: Filter },
   { op: "select", label: "Select", description: "Project and rename columns", Icon: Columns3 },
   { op: "groupby", label: "GroupBy", description: "Sorted grouped aggregations", Icon: Sigma },
@@ -122,6 +131,10 @@ export function LeftSidebar({
   const [winFunc, setWinFunc] = useState("row_number");
   const [selectCols, setSelectCols] = useState(colNames.join(", "));
   const [valueVars, setValueVars] = useState(colNames.slice(1).join(", "));
+  const [unionMode, setUnionMode] = useState("strict");
+  const [dedupKeep, setDedupKeep] = useState("first");
+  const [sortDesc, setSortDesc] = useState(false);
+  const [sortNullsLast, setSortNullsLast] = useState(true);
 
   useEffect(() => {
     setColA(firstCol);
@@ -270,6 +283,32 @@ export function LeftSidebar({
               : colB,
           partition_by: colA ? [colA] : [],
           order_by: [colC],
+        };
+      case "union":
+        return {
+          id,
+          op: "union",
+          tables: [selectedNodeId, rightNode],
+          mode: unionMode,
+        };
+      case "deduplicate":
+        return {
+          id,
+          op: "deduplicate",
+          input: selectedNodeId,
+          subset: [colA],
+          order_by: colB ? [colB] : [],
+          descending: sortDesc,
+          keep: dedupKeep,
+        };
+      case "sort":
+        return {
+          id,
+          op: "sort",
+          input: selectedNodeId,
+          by: [colA],
+          descending: [sortDesc],
+          nulls_last: sortNullsLast,
         };
       default:
         return { id, op: "select", input: selectedNodeId, columns: colNames };
@@ -591,6 +630,8 @@ export function LeftSidebar({
                     <option value="int64">int64</option>
                     <option value="string">string</option>
                     <option value="bool">bool</option>
+                    <option value="date">date</option>
+                    <option value="timestamp">timestamp</option>
                   </select>
                 </label>
                 <label className="dw-field">
@@ -707,6 +748,100 @@ export function LeftSidebar({
                 <label className="dw-field">
                   <span>Output column</span>
                   <input value={outputCol} onChange={(e) => setOutputCol(e.target.value)} />
+                </label>
+              </>
+            )}
+
+            {activeOp === "union" && (
+              <>
+                <label className="dw-field">
+                  <span>Second table</span>
+                  <select value={rightNode} onChange={(e) => setRightNode(e.target.value)}>
+                    {nodes.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="dw-field">
+                  <span>Mode</span>
+                  <select value={unionMode} onChange={(e) => setUnionMode(e.target.value)}>
+                    <option value="strict">strict</option>
+                    <option value="diagonal">diagonal</option>
+                  </select>
+                </label>
+              </>
+            )}
+
+            {activeOp === "deduplicate" && (
+              <>
+                <label className="dw-field">
+                  <span>Key column (subset)</span>
+                  <select value={colA} onChange={(e) => setColA(e.target.value)}>
+                    {colNames.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="dw-field">
+                  <span>Order by (optional)</span>
+                  <select value={colB} onChange={(e) => setColB(e.target.value)}>
+                    <option value="">(input order)</option>
+                    {colNames.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="dw-field">
+                  <span>Keep</span>
+                  <select value={dedupKeep} onChange={(e) => setDedupKeep(e.target.value)}>
+                    <option value="first">first</option>
+                    <option value="last">last</option>
+                  </select>
+                </label>
+                <label className="dw-field">
+                  <span>Descending</span>
+                  <input
+                    type="checkbox"
+                    checked={sortDesc}
+                    onChange={(e) => setSortDesc(e.target.checked)}
+                  />
+                </label>
+              </>
+            )}
+
+            {activeOp === "sort" && (
+              <>
+                <label className="dw-field">
+                  <span>Sort by</span>
+                  <select value={colA} onChange={(e) => setColA(e.target.value)}>
+                    {colNames.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="dw-field">
+                  <span>Descending</span>
+                  <input
+                    type="checkbox"
+                    checked={sortDesc}
+                    onChange={(e) => setSortDesc(e.target.checked)}
+                  />
+                </label>
+                <label className="dw-field">
+                  <span>Nulls last</span>
+                  <input
+                    type="checkbox"
+                    checked={sortNullsLast}
+                    onChange={(e) => setSortNullsLast(e.target.checked)}
+                  />
                 </label>
               </>
             )}

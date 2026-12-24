@@ -3,13 +3,21 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
+use arrow_array::builder::{
+    BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, StringBuilder,
+    TimestampMicrosecondBuilder,
+};
 use arrow_array::{ArrayRef, RecordBatch};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::key::{extract_key_value, KeyValue};
+use crate::temporal::{
+    date_diff_values, date_part_from_micros, date_trunc_days, format_date_days, format_date_with,
+    format_timestamp_micros, format_timestamp_with, parse_date_str, parse_timestamp_str,
+    MICROS_PER_DAY,
+};
 
 /// AST node representing a safe, allowlisted data-wrangling expression.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -506,6 +514,83 @@ fn validate_call(name: &str, args: &[Expr]) -> Result<(), CoreError> {
                 })?;
             }
         }
+        "parse_date" => {
+            if !(1..=2).contains(&arity) {
+                return Err(CoreError::InvalidArgument(
+                    "function 'parse_date' accepts 1 or 2 arguments".into(),
+                ));
+            }
+        }
+        "date_trunc" => {
+            if arity != 2 {
+                return Err(CoreError::InvalidArgument(
+                    "function 'date_trunc' requires exactly 2 arguments".into(),
+                ));
+            }
+            if let Expr::LiteralStr { value } = &args[1] {
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "day" | "week" | "month" | "quarter" | "year"
+                ) {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unsupported date_trunc unit '{value}'; expected day, week, month, quarter, or year"
+                    )));
+                }
+            } else {
+                return Err(CoreError::InvalidArgument(
+                    "function 'date_trunc' unit argument must be a string literal".into(),
+                ));
+            }
+        }
+        "date_part" => {
+            if arity != 2 {
+                return Err(CoreError::InvalidArgument(
+                    "function 'date_part' requires exactly 2 arguments".into(),
+                ));
+            }
+            if let Expr::LiteralStr { value } = &args[1] {
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "year" | "quarter" | "month" | "day" | "hour" | "minute" | "second"
+                ) {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unsupported date_part '{value}'; expected year, quarter, month, day, hour, minute, or second"
+                    )));
+                }
+            } else {
+                return Err(CoreError::InvalidArgument(
+                    "function 'date_part' part argument must be a string literal".into(),
+                ));
+            }
+        }
+        "date_diff" => {
+            if arity != 3 {
+                return Err(CoreError::InvalidArgument(
+                    "function 'date_diff' requires exactly 3 arguments (end, start, unit)".into(),
+                ));
+            }
+            if let Expr::LiteralStr { value } = &args[2] {
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "day" | "hour" | "minute" | "second"
+                ) {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unsupported date_diff unit '{value}'; expected day, hour, minute, or second"
+                    )));
+                }
+            } else {
+                return Err(CoreError::InvalidArgument(
+                    "function 'date_diff' unit argument must be a string literal".into(),
+                ));
+            }
+        }
+        "format_date" => {
+            if arity != 2 {
+                return Err(CoreError::InvalidArgument(
+                    "function 'format_date' requires exactly 2 arguments".into(),
+                ));
+            }
+        }
         other => {
             return Err(CoreError::InvalidArgument(format!(
                 "unsupported function '{other}' in controlled expression"
@@ -607,6 +692,8 @@ enum Val {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Date(i32),
+    Timestamp(i64),
     Str(String),
 }
 
@@ -617,6 +704,8 @@ impl Val {
             KeyValue::Bool(b) => Self::Bool(b),
             KeyValue::Int(i) => Self::Int(i as i64),
             KeyValue::Float(b) => Self::Float(f64::from_bits(b)),
+            KeyValue::Date(d) => Self::Date(d),
+            KeyValue::Timestamp(us) => Self::Timestamp(us),
             KeyValue::Str(s) => Self::Str(s),
         }
     }
@@ -627,7 +716,7 @@ impl Val {
             Self::Float(f) => Some(*f),
             Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
             Self::Str(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
-            Self::Null => None,
+            Self::Date(_) | Self::Timestamp(_) | Self::Null => None,
         }
     }
 
@@ -638,12 +727,32 @@ impl Val {
         }
     }
 
+    fn as_date_days(&self) -> Option<i32> {
+        match self {
+            Self::Date(d) => Some(*d),
+            Self::Timestamp(us) => Some(us.div_euclid(MICROS_PER_DAY) as i32),
+            Self::Str(s) => parse_date_str(s, None),
+            _ => None,
+        }
+    }
+
+    fn as_timestamp_micros(&self) -> Option<i64> {
+        match self {
+            Self::Timestamp(us) => Some(*us),
+            Self::Date(d) => Some(i64::from(*d) * MICROS_PER_DAY),
+            Self::Str(s) => parse_timestamp_str(s),
+            _ => None,
+        }
+    }
+
     fn to_str_lossy(&self) -> Option<String> {
         match self {
             Self::Null => None,
             Self::Bool(b) => Some(b.to_string()),
             Self::Int(i) => Some(i.to_string()),
             Self::Float(f) => Some(f.to_string()),
+            Self::Date(d) => Some(format_date_days(*d)),
+            Self::Timestamp(us) => Some(format_timestamp_micros(*us)),
             Self::Str(s) => Some(s.clone()),
         }
     }
@@ -751,6 +860,10 @@ fn eval_binary(op: &str, left: Val, right: Val) -> Result<Val, CoreError> {
                 (Val::Str(a), Val::Str(b)) => a.cmp(b),
                 (Val::Bool(a), Val::Bool(b)) => a.cmp(b),
                 (Val::Int(a), Val::Int(b)) => a.cmp(b),
+                (Val::Date(a), Val::Date(b)) => a.cmp(b),
+                (Val::Timestamp(a), Val::Timestamp(b)) => a.cmp(b),
+                (Val::Date(d), Val::Timestamp(us)) => (i64::from(*d) * MICROS_PER_DAY).cmp(us),
+                (Val::Timestamp(us), Val::Date(d)) => us.cmp(&(i64::from(*d) * MICROS_PER_DAY)),
                 _ => match (left.as_f64(), right.as_f64()) {
                     (Some(a), Some(b)) => a.total_cmp(&b),
                     _ => return Ok(Val::Null),
@@ -899,6 +1012,86 @@ fn eval_call(batch: &RecordBatch, name: &str, args: &[Expr], row: usize) -> Resu
             Some(s) => Val::Str(s),
             None => Val::Null,
         }),
+        "parse_date" => {
+            let val = eval_row(batch, &args[0], row)?;
+            let fmt = if args.len() == 2 {
+                match eval_row(batch, &args[1], row)?.to_str_lossy() {
+                    Some(s) => Some(s),
+                    None => return Ok(Val::Null),
+                }
+            } else {
+                None
+            };
+            let parsed = match val {
+                Val::Null => None,
+                Val::Date(d) => Some(d),
+                Val::Timestamp(us) => Some(us.div_euclid(MICROS_PER_DAY) as i32),
+                Val::Str(s) => parse_date_str(&s, fmt.as_deref()),
+                _ => None,
+            };
+            Ok(parsed.map_or(Val::Null, Val::Date))
+        }
+        "date_trunc" => {
+            let val = eval_row(batch, &args[0], row)?;
+            let unit = eval_row(batch, &args[1], row)?
+                .to_str_lossy()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let Some(days) = val.as_date_days() else {
+                return Ok(Val::Null);
+            };
+            Ok(Val::Date(date_trunc_days(days, &unit)?))
+        }
+        "date_part" => {
+            let val = eval_row(batch, &args[0], row)?;
+            let part = eval_row(batch, &args[1], row)?
+                .to_str_lossy()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let Some(us) = val.as_timestamp_micros() else {
+                return Ok(Val::Null);
+            };
+            Ok(Val::Int(date_part_from_micros(us, &part)?))
+        }
+        "date_diff" => {
+            let end_val = eval_row(batch, &args[0], row)?;
+            let start_val = eval_row(batch, &args[1], row)?;
+            let unit = eval_row(batch, &args[2], row)?
+                .to_str_lossy()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let (Some(end_us), Some(start_us), Some(end_d), Some(start_d)) = (
+                end_val.as_timestamp_micros(),
+                start_val.as_timestamp_micros(),
+                end_val.as_date_days(),
+                start_val.as_date_days(),
+            ) else {
+                return Ok(Val::Null);
+            };
+            Ok(Val::Int(date_diff_values(
+                end_us, start_us, end_d, start_d, &unit,
+            )?))
+        }
+        "format_date" => {
+            let val = eval_row(batch, &args[0], row)?;
+            let Some(fmt) = eval_row(batch, &args[1], row)?.to_str_lossy() else {
+                return Ok(Val::Null);
+            };
+            let formatted = match val {
+                Val::Null => None,
+                Val::Date(d) => format_date_with(d, &fmt),
+                Val::Timestamp(us) => format_timestamp_with(us, &fmt),
+                Val::Str(s) => {
+                    if let Some(us) = parse_timestamp_str(&s) {
+                        format_timestamp_with(us, &fmt)
+                    } else {
+                        parse_date_str(&s, None).and_then(|d| format_date_with(d, &fmt))
+                    }
+                }
+                _ => None,
+            };
+            Ok(formatted.map_or(Val::Null, Val::Str))
+        }
         other => Err(CoreError::InvalidArgument(format!(
             "unsupported function '{other}'"
         ))),
@@ -907,6 +1100,8 @@ fn eval_call(batch: &RecordBatch, name: &str, args: &[Expr], row: usize) -> Resu
 
 fn values_to_array(values: &[Val]) -> Result<ArrayRef, CoreError> {
     let has_str = values.iter().any(|v| matches!(v, Val::Str(_)));
+    let has_ts = values.iter().any(|v| matches!(v, Val::Timestamp(_)));
+    let has_date = values.iter().any(|v| matches!(v, Val::Date(_)));
     let has_float = values.iter().any(|v| matches!(v, Val::Float(_)));
     let has_int = values.iter().any(|v| matches!(v, Val::Int(_)));
     let has_bool = values.iter().any(|v| matches!(v, Val::Bool(_)));
@@ -916,6 +1111,24 @@ fn values_to_array(values: &[Val]) -> Result<ArrayRef, CoreError> {
         for v in values {
             match v.to_str_lossy() {
                 Some(s) => b.append_value(s),
+                None => b.append_null(),
+            }
+        }
+        Ok(Arc::new(b.finish()))
+    } else if has_ts {
+        let mut b = TimestampMicrosecondBuilder::with_capacity(values.len());
+        for v in values {
+            match v.as_timestamp_micros() {
+                Some(us) => b.append_value(us),
+                None => b.append_null(),
+            }
+        }
+        Ok(Arc::new(b.finish()))
+    } else if has_date {
+        let mut b = Date32Builder::with_capacity(values.len());
+        for v in values {
+            match v.as_date_days() {
+                Some(d) => b.append_value(d),
                 None => b.append_null(),
             }
         }
