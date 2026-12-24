@@ -1,0 +1,69 @@
+.dagwrangler-root {
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  border: 1px solid #d0d7de;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #ffffff;
+  color: #1f2328;
+}
+
+.dagwrangler-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid #d0d7de;
+  background: #f6f8fa;
+}
+
+.dagwrangler-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.dagwrangler-subtitle {
+  font-weight: 400;
+  font-size: 12px;
+  color: #57606a;
+}
+
+.dagwrangler-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dagwrangler-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.dagwrangler-badge--pass {
+  background: #dafbe1;
+  color: #1a7f37;
+}
+
+.dagwrangler-badge--warn {
+  background: #fff8c5;
+  color: #9a6700;
+}
+
+.dagwrangler-badge--fail {
+  background: #ffebe9;
+  color: #cf222e;
+}
+
+.dagwrangler-canvas {
+  width: 100%;
+  height: 420px;
+  min-height: 420px;
+}
