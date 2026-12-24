@@ -295,35 +295,48 @@ export function RightInspector({
                       </div>
                     </>
                   )}
+                  {currentCol.kind === "temporal" && (
+                    <>
+                      <div>
+                        <dt>Min</dt>
+                        <dd>{currentCol.min_display ?? formatStat(currentCol.min)}</dd>
+                      </div>
+                      <div>
+                        <dt>Max</dt>
+                        <dd>{currentCol.max_display ?? formatStat(currentCol.max)}</dd>
+                      </div>
+                    </>
+                  )}
                 </dl>
 
-                {currentCol.kind === "numeric" && currentCol.histogram.length > 0 && (
-                  <div className="dw-summary-chart-box">
-                    <div className="dw-summary-chart-box__label">Distribution</div>
-                    <svg viewBox="0 0 220 84" className="dw-summary-hist" aria-hidden="true">
-                      {currentCol.histogram.map((bin, idx) => {
-                        const maxC = Math.max(...currentCol.histogram.map((b) => b.count), 1);
-                        const barW = 220 / currentCol.histogram.length - 3;
-                        const barH = Math.max(2, (bin.count / maxC) * 74);
-                        return (
-                          <rect
-                            key={idx}
-                            x={idx * (barW + 3)}
-                            y={80 - barH}
-                            width={barW}
-                            height={barH}
-                            rx={2}
-                            className="dw-mini-chart__bar"
-                          />
-                        );
-                      })}
-                    </svg>
-                    <div className="dw-summary-hist__axis">
-                      <span>{formatStat(currentCol.min)}</span>
-                      <span>{formatStat(currentCol.max)}</span>
+                {(currentCol.kind === "numeric" || currentCol.kind === "temporal") &&
+                  currentCol.histogram.length > 0 && (
+                    <div className="dw-summary-chart-box">
+                      <div className="dw-summary-chart-box__label">Distribution</div>
+                      <svg viewBox="0 0 220 84" className="dw-summary-hist" aria-hidden="true">
+                        {currentCol.histogram.map((bin, idx) => {
+                          const maxC = Math.max(...currentCol.histogram.map((b) => b.count), 1);
+                          const barW = 220 / currentCol.histogram.length - 3;
+                          const barH = Math.max(2, (bin.count / maxC) * 74);
+                          return (
+                            <rect
+                              key={idx}
+                              x={idx * (barW + 3)}
+                              y={80 - barH}
+                              width={barW}
+                              height={barH}
+                              rx={2}
+                              className="dw-mini-chart__bar"
+                            />
+                          );
+                        })}
+                      </svg>
+                      <div className="dw-summary-hist__axis">
+                        <span>{currentCol.min_display ?? formatStat(currentCol.min)}</span>
+                        <span>{currentCol.max_display ?? formatStat(currentCol.max)}</span>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
                 {currentCol.top_values.length > 0 && (
                   <div className="dw-summary-chart-box">

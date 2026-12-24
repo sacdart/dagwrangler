@@ -3,13 +3,18 @@
 use std::cmp::Ordering;
 
 use arrow_array::{
-    Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, BooleanArray, Date32Array, Date64Array, Decimal128Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 
 use crate::error::CoreError;
+use crate::temporal::{
+    format_date_days, format_timestamp_micros, MICROS_PER_DAY, MICROS_PER_SECOND,
+};
 
 /// Canonical value used for hashing, equality, and deterministic sorting across Arrow types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -17,6 +22,8 @@ pub enum KeyValue {
     Bool(bool),
     Int(i128),
     Float(u64),
+    Date(i32),
+    Timestamp(i64),
     Str(String),
     Null,
 }
@@ -52,6 +59,8 @@ impl KeyValue {
                     v.to_string()
                 }
             }
+            Self::Date(days) => format_date_days(*days),
+            Self::Timestamp(us) => format_timestamp_micros(*us),
             Self::Str(s) => s.clone(),
         }
     }
@@ -61,8 +70,9 @@ impl KeyValue {
             Self::Bool(_) => 0,
             Self::Int(_) => 1,
             Self::Float(_) => 2,
-            Self::Str(_) => 3,
-            Self::Null => 4,
+            Self::Date(_) | Self::Timestamp(_) => 3,
+            Self::Str(_) => 4,
+            Self::Null => 5,
         }
     }
 }
@@ -83,6 +93,10 @@ impl Ord for KeyValue {
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Int(a), Self::Int(b)) => a.cmp(b),
             (Self::Float(a), Self::Float(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
+            (Self::Date(d), Self::Timestamp(us)) => (i64::from(*d) * MICROS_PER_DAY).cmp(us),
+            (Self::Timestamp(us), Self::Date(d)) => us.cmp(&(i64::from(*d) * MICROS_PER_DAY)),
             (Self::Str(a), Self::Str(b)) => a.cmp(b),
             _ => self.type_rank().cmp(&other.type_rank()),
         }
@@ -160,6 +174,26 @@ pub fn extract_key_value(array: &dyn Array, row: usize) -> Result<KeyValue, Core
                 let divisor = 10_f64.powi(i32::from(*scale));
                 Ok(KeyValue::from_f64(raw as f64 / divisor))
             }
+        }
+        DataType::Date32 => Ok(KeyValue::Date(downcast::<Date32Array>(array)?.value(row))),
+        DataType::Date64 => {
+            let ms = downcast::<Date64Array>(array)?.value(row);
+            Ok(KeyValue::Date(ms.div_euclid(86_400_000) as i32))
+        }
+        DataType::Timestamp(unit, _) => {
+            let us = match unit {
+                TimeUnit::Second => downcast::<TimestampSecondArray>(array)?
+                    .value(row)
+                    .saturating_mul(MICROS_PER_SECOND),
+                TimeUnit::Millisecond => downcast::<TimestampMillisecondArray>(array)?
+                    .value(row)
+                    .saturating_mul(1_000),
+                TimeUnit::Microsecond => downcast::<TimestampMicrosecondArray>(array)?.value(row),
+                TimeUnit::Nanosecond => downcast::<TimestampNanosecondArray>(array)?
+                    .value(row)
+                    .div_euclid(1_000),
+            };
+            Ok(KeyValue::Timestamp(us))
         }
         DataType::Utf8 => Ok(KeyValue::Str(
             downcast::<StringArray>(array)?.value(row).to_string(),

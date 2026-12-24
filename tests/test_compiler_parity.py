@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from typing import Any
 
 import duckdb
@@ -17,6 +18,8 @@ from dagwrangler.spec import (
     AuditSignOff,
     CastAuditPolicy,
     CastNode,
+    DeduplicateAuditPolicy,
+    DeduplicateNode,
     DeriveNode,
     FillNaAuditPolicy,
     FillNaNode,
@@ -31,7 +34,10 @@ from dagwrangler.spec import (
     RegexAuditPolicy,
     RegexNode,
     SelectNode,
+    SortNode,
     SourceNode,
+    UnionAuditPolicy,
+    UnionNode,
     UnpivotNode,
     WindowAuditPolicy,
     WindowNode,
@@ -59,6 +65,13 @@ def _normalize_rows(table: Any) -> tuple[list[str], list[tuple[Any, ...]]]:
         for val in row:
             if pd.isna(val):
                 norm_row.append(None)
+            elif isinstance(val, (datetime, pd.Timestamp)):
+                if val.hour == 0 and val.minute == 0 and val.second == 0 and val.microsecond == 0:
+                    norm_row.append(val.strftime("%Y-%m-%d"))
+                else:
+                    norm_row.append(val.strftime("%Y-%m-%d %H:%M:%S"))
+            elif isinstance(val, date):
+                norm_row.append(val.isoformat())
             elif isinstance(val, float):
                 norm_row.append(round(val, 6))
             else:
@@ -528,3 +541,178 @@ def test_compiled_runtime_assertions_catch_cast_and_window_drift() -> None:
             fn(bad_in)
         with pytest.raises(AssertionError, match="tie"):
             fn(tied_in)
+
+
+def test_temporal_pipeline_parity_across_five_engines() -> None:
+    events_pd = pd.DataFrame(
+        {
+            "id": [1, 2, 3, 4],
+            "raw_date": ["2026-01-15", "2026-02-20", "bad", "2026-04-05"],
+            "raw_ts": [
+                "2026-01-15 10:30:00",
+                "2026-02-20 14:45:00",
+                "2026-03-01 09:00:00",
+                "2026-04-05 08:00:00",
+            ],
+            "end_date": ["2026-01-20", "2026-03-02", "2026-03-11", "2026-04-10"],
+        }
+    )
+    events_pl = pl.from_pandas(events_pd)
+    spec = PipelineSpec(
+        name="temporal_parity",
+        nodes=[
+            SourceNode(id="events"),
+            CastNode(
+                id="cast_d",
+                input="events",
+                column="raw_date",
+                target_type="date",
+                output_column="order_date",
+                audit=CastAuditPolicy(max_new_null_warn=0.5),
+            ),
+            CastNode(
+                id="cast_ts",
+                input="cast_d",
+                column="raw_ts",
+                target_type="timestamp",
+                output_column="order_ts",
+            ),
+            DeriveNode(
+                id="d_trunc",
+                input="cast_ts",
+                output_column="month_start",
+                expression='date_trunc(order_date, "month")',
+            ),
+            DeriveNode(
+                id="d_part",
+                input="d_trunc",
+                output_column="qtr",
+                expression='date_part(order_ts, "quarter")',
+            ),
+            DeriveNode(
+                id="d_diff",
+                input="d_part",
+                output_column="days_to_end",
+                expression='date_diff(parse_date(end_date), order_date, "day")',
+            ),
+            DeriveNode(
+                id="d_fmt",
+                input="d_diff",
+                output_column="ym",
+                expression='format_date(order_date, "%Y/%m")',
+            ),
+            FilterNode(
+                id="recent",
+                input="d_fmt",
+                conditions=[FilterCondition(column="order_date", op=">=", value="2026-02-01")],
+            ),
+        ],
+        output="recent",
+    )
+
+    rust_res = run_pipeline(spec, {"events": events_pd}, force_full=True)
+    assert rust_res.audit_report.is_verified
+    rust_norm = _normalize_rows(rust_res.output_table)
+
+    pd_art = compile_pipeline(spec, target="pandas", audit_report=rust_res.audit_report)
+    assert verify_sync(spec, pd_art.code)
+    pd_out = _exec_module(pd_art.code)["run_pipeline"](events_pd)
+    assert _normalize_rows(pd_out) == rust_norm
+
+    pl_art = compile_pipeline(spec, target="polars", audit_report=rust_res.audit_report)
+    pl_out = _exec_module(pl_art.code)["run_pipeline"](events_pl)
+    assert _normalize_rows(pl_out) == rust_norm
+
+    ddb_py_art = compile_pipeline(spec, target="duckdb-py", audit_report=rust_res.audit_report)
+    ddb_py_out = _exec_module(ddb_py_art.code)["run_pipeline"](events_pd)
+    assert _normalize_rows(ddb_py_out) == rust_norm
+
+    ddb_sql_art = compile_pipeline(spec, target="duckdb-sql", audit_report=rust_res.audit_report)
+    con = duckdb.connect()
+    try:
+        con.register("events", events_pd)
+        ddb_sql_out = con.sql(ddb_sql_art.code).arrow().read_all()
+    finally:
+        con.close()
+    assert _normalize_rows(ddb_sql_out) == rust_norm
+
+
+@pytest.mark.parametrize("keep", ["first", "last"])
+@pytest.mark.parametrize("nulls_last", [True, False])
+def test_union_deduplicate_and_sort_parity_across_five_engines(
+    keep: str,
+    nulls_last: bool,
+) -> None:
+    part_a = pd.DataFrame(
+        {
+            "k": ["a", "b"],
+            "ts": [1, 2],
+            "val": [10.0, None],
+        }
+    )
+    part_b = pd.DataFrame(
+        {
+            "k": ["a", "c"],
+            "ts": [3, 1],
+            "val": [20.0, 5.0],
+        }
+    )
+    spec = PipelineSpec(
+        name=f"rel_{keep}_{nulls_last}",
+        nodes=[
+            SourceNode(id="part_a"),
+            SourceNode(id="part_b"),
+            UnionNode(
+                id="stacked",
+                tables=["part_a", "part_b"],
+                mode="strict",
+                audit=UnionAuditPolicy(),
+            ),
+            DeduplicateNode(
+                id="deduped",
+                input="stacked",
+                subset=["k"],
+                order_by=["ts"],
+                descending=False,
+                keep=keep,  # type: ignore[arg-type]
+                audit=DeduplicateAuditPolicy(max_drop_ratio_warn=0.5),
+            ),
+            SortNode(
+                id="sorted",
+                input="deduped",
+                by=["val", "k"],
+                descending=[True, False],
+                nulls_last=nulls_last,
+            ),
+        ],
+        output="sorted",
+    )
+
+    rust_res = run_pipeline(spec, {"part_a": part_a, "part_b": part_b}, force_full=True)
+    assert rust_res.audit_report.is_verified
+    rust_norm = _normalize_rows(rust_res.output_table)
+
+    pd_out = _exec_module(
+        compile_pipeline(spec, target="pandas", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](part_a, part_b)
+    assert _normalize_rows(pd_out) == rust_norm
+
+    pl_out = _exec_module(
+        compile_pipeline(spec, target="polars", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](pl.from_pandas(part_a), pl.from_pandas(part_b))
+    assert _normalize_rows(pl_out) == rust_norm
+
+    ddb_py_out = _exec_module(
+        compile_pipeline(spec, target="duckdb-py", audit_report=rust_res.audit_report).code
+    )["run_pipeline"](part_a, part_b)
+    assert _normalize_rows(ddb_py_out) == rust_norm
+
+    ddb_sql_art = compile_pipeline(spec, target="duckdb-sql", audit_report=rust_res.audit_report)
+    con = duckdb.connect()
+    try:
+        con.register("part_a", part_a)
+        con.register("part_b", part_b)
+        ddb_sql_out = con.sql(ddb_sql_art.code).arrow().read_all()
+    finally:
+        con.close()
+    assert _normalize_rows(ddb_sql_out) == rust_norm

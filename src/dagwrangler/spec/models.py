@@ -16,9 +16,11 @@ Cardinality = Literal["1:1", "1:m", "m:1", "m:m"]
 JoinHow = Literal["inner", "left", "right", "outer"]
 AggName = Literal["sum", "mean", "min", "max", "count", "first"]
 FilterOp = Literal["==", "!=", ">", ">=", "<", "<=", "is_null", "not_null", "in"]
-CastTarget = Literal["int64", "float64", "string", "bool"]
+CastTarget = Literal["int64", "float64", "string", "bool", "date", "timestamp"]
 FillNaStrategy = Literal["constant", "mean", "median", "mode", "zero"]
 RegexMode = Literal["extract", "replace"]
+UnionMode = Literal["strict", "diagonal"]
+DedupKeep = Literal["first", "last"]
 WindowFunc = Literal[
     "row_number",
     "rank",
@@ -488,6 +490,106 @@ class WindowNode(BaseModel):
         return [self.input]
 
 
+class UnionAuditPolicy(BaseModel):
+    """Threshold policy for vertical union schema and dtype drift checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allow_schema_mismatch: bool = False
+    allow_dtype_drift: bool = False
+
+
+class DeduplicateAuditPolicy(BaseModel):
+    """Threshold policy for deduplication row drops and non-deterministic ties."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_drop_ratio_warn: float = 0.5
+    max_drop_ratio_fail: float | None = None
+    max_nondeterministic_tie_warn: float = 0.0
+    max_nondeterministic_tie_fail: float | None = None
+
+
+class UnionNode(BaseModel):
+    """Vertical concatenation node auditing schema mismatches and dtype drift."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["union"] = "union"
+    tables: list[str] = Field(min_length=2)
+    mode: UnionMode = "strict"
+    audit: UnionAuditPolicy = Field(default_factory=UnionAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    def inputs(self) -> list[str]:
+        return list(self.tables)
+
+
+class DeduplicateNode(BaseModel):
+    """Deduplication node auditing dropped row share and non-deterministic tie conflicts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["deduplicate"] = "deduplicate"
+    input: str
+    subset: list[str] = Field(min_length=1)
+    order_by: list[str] = Field(default_factory=list)
+    descending: bool = False
+    keep: DedupKeep = "first"
+    audit: DeduplicateAuditPolicy = Field(default_factory=DeduplicateAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class SortNode(BaseModel):
+    """Deterministic multi-column sort node with consistent NULL ordering."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["sort"] = "sort"
+    input: str
+    by: list[str] = Field(min_length=1)
+    descending: list[bool] | bool = False
+    nulls_last: bool = True
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    @model_validator(mode="after")
+    def _check_directions(self) -> SortNode:
+        if isinstance(self.descending, list) and len(self.descending) != len(self.by):
+            msg = "Sort 'descending' list must have the same length as 'by'"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def descending_flags(self) -> list[bool]:
+        if isinstance(self.descending, bool):
+            return [self.descending] * len(self.by)
+        return list(self.descending)
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
 type PipelineNode = Annotated[
     SourceNode
     | JoinNode
@@ -500,7 +602,10 @@ type PipelineNode = Annotated[
     | FillNaNode
     | RegexNode
     | DeriveNode
-    | WindowNode,
+    | WindowNode
+    | UnionNode
+    | DeduplicateNode
+    | SortNode,
     Field(discriminator="op"),
 ]
 

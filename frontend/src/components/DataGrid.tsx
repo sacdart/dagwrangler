@@ -12,7 +12,7 @@ export interface DataGridProps {
 }
 
 function MiniProfileChart({ column }: { column: ColumnProfile }) {
-  if (column.kind === "numeric" && column.histogram.length > 0) {
+  if ((column.kind === "numeric" || column.kind === "temporal") && column.histogram.length > 0) {
     const maxCount = Math.max(...column.histogram.map((b) => b.count), 1);
     const barCount = column.histogram.length;
     const w = 120;

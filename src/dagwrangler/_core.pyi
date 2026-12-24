@@ -96,3 +96,20 @@ def execute_window(
     table: Any,
     spec_json: str,
 ) -> tuple[Any, dict[str, Any]]: ...
+def execute_union(
+    tables: Sequence[Any],
+    mode: str = "strict",
+) -> tuple[Any, dict[str, Any]]: ...
+def execute_deduplicate(
+    table: Any,
+    subset: list[str],
+    order_by: list[str],
+    descending: bool = False,
+    keep: str = "first",
+) -> tuple[Any, dict[str, Any]]: ...
+def execute_sort(
+    table: Any,
+    by: list[str],
+    descending: list[bool],
+    nulls_last: bool = True,
+) -> Any: ...

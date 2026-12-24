@@ -15,16 +15,19 @@ from dagwrangler.audit import (
     NodeAuditReport,
     PipelineAuditReport,
     evaluate_cast_audit,
+    evaluate_deduplicate_audit,
     evaluate_fillna_audit,
     evaluate_filter_audit,
     evaluate_join_audit,
     evaluate_pivot_audit,
     evaluate_regex_audit,
+    evaluate_union_audit,
     evaluate_window_audit,
 )
 from dagwrangler.engine.interop import TableInput, to_pyarrow_table
 from dagwrangler.spec import (
     CastNode,
+    DeduplicateNode,
     DeriveNode,
     FillNaNode,
     FilterNode,
@@ -34,7 +37,9 @@ from dagwrangler.spec import (
     PivotNode,
     RegexNode,
     SelectNode,
+    SortNode,
     SourceNode,
+    UnionNode,
     UnpivotNode,
     WindowNode,
 )
@@ -278,6 +283,53 @@ def run_pipeline(
             node_tables[node.id] = out_tbl
             node_reports.append(
                 evaluate_window_audit(node, wmetrics, output_columns=list(out_tbl.column_names))
+            )
+            continue
+
+        if isinstance(node, UnionNode):
+            in_tables = [node_tables[t] for t in node.tables]
+            out_tbl, umetrics = _core.execute_union(in_tables, node.mode)
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                evaluate_union_audit(node, umetrics, output_columns=list(out_tbl.column_names))
+            )
+            continue
+
+        if isinstance(node, DeduplicateNode):
+            inp_tbl = node_tables[node.input]
+            out_tbl, dedup_metrics = _core.execute_deduplicate(
+                inp_tbl,
+                node.subset,
+                node.order_by,
+                node.descending,
+                node.keep,
+            )
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                evaluate_deduplicate_audit(
+                    node,
+                    dedup_metrics,
+                    output_columns=list(out_tbl.column_names),
+                )
+            )
+            continue
+
+        if isinstance(node, SortNode):
+            inp_tbl = node_tables[node.input]
+            out_tbl = _core.execute_sort(
+                inp_tbl,
+                node.by,
+                node.descending_flags,
+                node.nulls_last,
+            )
+            node_tables[node.id] = out_tbl
+            node_reports.append(
+                NodeAuditReport(
+                    node_id=node.id,
+                    op=node.op,
+                    metrics={"rows": out_tbl.num_rows, "columns": out_tbl.num_columns},
+                    output_columns=list(out_tbl.column_names),
+                )
             )
             continue
 

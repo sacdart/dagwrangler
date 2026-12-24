@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, UInt32Builder,
+    BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, StringBuilder,
+    TimestampMicrosecondBuilder, UInt32Builder,
 };
 use arrow_array::{
     Array, ArrayRef, Float64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
@@ -172,11 +173,12 @@ fn parse_f64_from_key(kv: &KeyValue) -> Option<f64> {
         KeyValue::Float(b) => Some(f64::from_bits(*b)).filter(|v| v.is_finite()),
         KeyValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         KeyValue::Str(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
-        KeyValue::Null => None,
+        KeyValue::Date(_) | KeyValue::Timestamp(_) | KeyValue::Null => None,
     }
 }
 
-/// Casts `column` to `target_type` (`int64`, `float64`, `string`, `bool`) while auditing new nulls and truncation.
+/// Casts `column` to `target_type` (`int64`, `float64`, `string`, `bool`, `date`, `timestamp`)
+/// while auditing new nulls and truncation.
 pub fn execute_cast(
     batch: &RecordBatch,
     column: &str,
@@ -267,10 +269,62 @@ pub fn execute_cast(
                         "false" | "0" | "no" => Some(false),
                         _ => None,
                     },
-                    KeyValue::Null => None,
+                    KeyValue::Date(_) | KeyValue::Timestamp(_) | KeyValue::Null => None,
                 };
                 if let Some(flag) = parsed {
                     b.append_value(flag);
+                } else {
+                    new_null_count += 1;
+                    failed_set.insert(kv.display_value());
+                    b.append_null();
+                }
+            }
+            Arc::new(b.finish())
+        }
+        "date" => {
+            let mut b = Date32Builder::with_capacity(num_rows);
+            for row in 0..num_rows {
+                let kv = extract_key_value(col, row)?;
+                if kv.is_null() {
+                    b.append_null();
+                    continue;
+                }
+                non_null_input += 1;
+                let parsed = match &kv {
+                    KeyValue::Date(d) => Some(*d),
+                    KeyValue::Timestamp(us) => {
+                        Some(us.div_euclid(crate::temporal::MICROS_PER_DAY) as i32)
+                    }
+                    KeyValue::Str(s) => crate::temporal::parse_date_str(s, None),
+                    _ => None,
+                };
+                if let Some(days) = parsed {
+                    b.append_value(days);
+                } else {
+                    new_null_count += 1;
+                    failed_set.insert(kv.display_value());
+                    b.append_null();
+                }
+            }
+            Arc::new(b.finish())
+        }
+        "timestamp" => {
+            let mut b = TimestampMicrosecondBuilder::with_capacity(num_rows);
+            for row in 0..num_rows {
+                let kv = extract_key_value(col, row)?;
+                if kv.is_null() {
+                    b.append_null();
+                    continue;
+                }
+                non_null_input += 1;
+                let parsed = match &kv {
+                    KeyValue::Timestamp(us) => Some(*us),
+                    KeyValue::Date(d) => Some(i64::from(*d) * crate::temporal::MICROS_PER_DAY),
+                    KeyValue::Str(s) => crate::temporal::parse_timestamp_str(s),
+                    _ => None,
+                };
+                if let Some(us) = parsed {
+                    b.append_value(us);
                 } else {
                     new_null_count += 1;
                     failed_set.insert(kv.display_value());

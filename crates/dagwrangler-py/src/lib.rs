@@ -19,6 +19,10 @@ use dagwrangler_core::ops::{
     FilterConditionSpec, GroupAggSpec,
 };
 use dagwrangler_core::profile::profile_batch as core_profile_batch;
+use dagwrangler_core::relational::{
+    execute_deduplicate as core_execute_deduplicate, execute_sort as core_execute_sort,
+    execute_union as core_execute_union,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -73,6 +77,8 @@ fn profile_table<'py>(
         d.set_item("distinct_ratio", col.distinct_ratio)?;
         d.set_item("min", col.min)?;
         d.set_item("max", col.max)?;
+        d.set_item("min_display", col.min_display)?;
+        d.set_item("max_display", col.max_display)?;
         d.set_item("mean", col.mean)?;
         d.set_item("median", col.median)?;
         d.set_item("std", col.std)?;
@@ -421,6 +427,74 @@ fn execute_window<'py>(
     Ok((batch_to_pyarrow(py, out_batch)?, out))
 }
 
+#[pyfunction]
+#[pyo3(signature = (tables, mode="strict"))]
+fn execute_union<'py>(
+    py: Python<'py>,
+    tables: Vec<PyTable>,
+    mode: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let mut batches = Vec::with_capacity(tables.len());
+    for tbl in tables {
+        batches.push(table_to_batch(tbl)?);
+    }
+    let (out_batch, metrics) = core_execute_union(&batches, mode).map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("input_tables", metrics.input_tables)?;
+    out.set_item("input_row_counts", metrics.input_row_counts)?;
+    out.set_item("output_rows", metrics.output_rows)?;
+    out.set_item("missing_columns", metrics.missing_columns)?;
+    out.set_item("dtype_mismatches", metrics.dtype_mismatches)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (table, subset, order_by, descending=false, keep="first"))]
+fn execute_deduplicate<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    subset: Vec<String>,
+    order_by: Vec<String>,
+    descending: bool,
+    keep: &str,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let batch = table_to_batch(table)?;
+    let (out_batch, metrics) =
+        core_execute_deduplicate(&batch, &subset, &order_by, descending, keep)
+            .map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("input_rows", metrics.input_rows)?;
+    out.set_item("output_rows", metrics.output_rows)?;
+    out.set_item("dropped_rows", metrics.dropped_rows)?;
+    out.set_item("drop_ratio", metrics.drop_ratio)?;
+    out.set_item("duplicate_key_groups", metrics.duplicate_key_groups)?;
+    out.set_item(
+        "nondeterministic_group_count",
+        metrics.nondeterministic_group_count,
+    )?;
+    out.set_item(
+        "nondeterministic_row_count",
+        metrics.nondeterministic_row_count,
+    )?;
+    out.set_item("nondeterministic_ratio", metrics.nondeterministic_ratio)?;
+    out.set_item("conflict_samples", metrics.conflict_samples)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (table, by, descending, nulls_last=true))]
+fn execute_sort<'py>(
+    py: Python<'py>,
+    table: PyTable,
+    by: Vec<String>,
+    descending: Vec<bool>,
+    nulls_last: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let batch = table_to_batch(table)?;
+    let out_batch = core_execute_sort(&batch, &by, &descending, nulls_last).map_err(to_py_err)?;
+    batch_to_pyarrow(py, out_batch)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
@@ -441,5 +515,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execute_regex, m)?)?;
     m.add_function(wrap_pyfunction!(execute_derive, m)?)?;
     m.add_function(wrap_pyfunction!(execute_window, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_union, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_deduplicate, m)?)?;
+    m.add_function(wrap_pyfunction!(execute_sort, m)?)?;
     Ok(())
 }
