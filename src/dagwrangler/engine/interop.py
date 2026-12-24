@@ -30,6 +30,14 @@ def to_arrow_stream(table: TableInput) -> Any:
     raise TypeError(msg)
 
 
+def to_pyarrow_table(table: TableInput) -> pa.Table:
+    """Materialize any supported tabular input as a `pyarrow.Table`."""
+    if isinstance(table, pa.Table):
+        return table
+    stream = to_arrow_stream(table)
+    return pa.table(stream)
+
+
 def summarize_table(table: TableInput) -> tuple[int, int, list[str]]:
     """Summarize a tabular input in Rust via the Arrow C Data Interface."""
     return _core.summarize_table(to_arrow_stream(table))

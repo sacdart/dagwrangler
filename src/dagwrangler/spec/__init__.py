@@ -1,5 +1,57 @@
-"""Declarative YAML/JSON pipeline specification models.
+"""Declarative YAML/JSON pipeline specification models and serialization helpers."""
 
-Defines the Git-committable DAG schema including source and transformation nodes,
-directed edges, per-step audit policies, and explicit sign-off acknowledgements.
-"""
+from dagwrangler.spec.io import (
+    load_spec,
+    save_spec,
+    spec_from_json,
+    spec_from_yaml,
+    spec_to_json,
+    spec_to_yaml,
+)
+from dagwrangler.spec.models import (
+    AggName,
+    AggregationSpec,
+    AuditSignOff,
+    Cardinality,
+    FilterAuditPolicy,
+    FilterCondition,
+    FilterNode,
+    FilterOp,
+    GroupByNode,
+    JoinAuditPolicy,
+    JoinHow,
+    JoinNode,
+    PipelineNode,
+    PipelineSpec,
+    PivotAuditPolicy,
+    PivotNode,
+    SelectNode,
+    SourceNode,
+)
+
+__all__ = [
+    "AggName",
+    "AggregationSpec",
+    "AuditSignOff",
+    "Cardinality",
+    "FilterAuditPolicy",
+    "FilterCondition",
+    "FilterNode",
+    "FilterOp",
+    "GroupByNode",
+    "JoinAuditPolicy",
+    "JoinHow",
+    "JoinNode",
+    "PipelineNode",
+    "PipelineSpec",
+    "PivotAuditPolicy",
+    "PivotNode",
+    "SelectNode",
+    "SourceNode",
+    "load_spec",
+    "save_spec",
+    "spec_from_json",
+    "spec_from_yaml",
+    "spec_to_json",
+    "spec_to_yaml",
+]

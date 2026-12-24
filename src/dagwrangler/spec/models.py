@@ -1,0 +1,370 @@
+"""Pydantic models for declarative YAML/JSON `dagwrangler` pipeline specifications."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import deque
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+Cardinality = Literal["1:1", "1:m", "m:1", "m:m"]
+JoinHow = Literal["inner", "left", "right", "outer"]
+AggName = Literal["sum", "mean", "min", "max", "count", "first"]
+FilterOp = Literal["==", "!=", ">", ">=", "<", "<=", "is_null", "not_null", "in"]
+
+
+def _validate_identifier(value: str, label: str) -> str:
+    if not IDENTIFIER_RE.match(value):
+        msg = f"{label} {value!r} must match {IDENTIFIER_RE.pattern}"
+        raise ValueError(msg)
+    return value
+
+
+class AuditSignOff(BaseModel):
+    """Explicit drift-bounded sign-off persisted inside a node's YAML spec."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    check: str
+    observed: float
+    max_allowed: float
+    reason: str = Field(min_length=1)
+    signed_at: str
+
+
+class JoinAuditPolicy(BaseModel):
+    """Threshold policy for join audit checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_cardinality: Cardinality | None = None
+    max_expansion_warn: float = 1.05
+    max_expansion_fail: float | None = 2.0
+    max_orphan_left_warn: float = 0.0
+    max_orphan_left_fail: float | None = None
+    max_orphan_right_warn: float | None = None
+    max_orphan_right_fail: float | None = None
+    allow_column_collisions: bool = False
+
+
+class PivotAuditPolicy(BaseModel):
+    """Threshold policy for pivot audit checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_duplicate_cell_warn: float = 0.0
+    max_duplicate_cell_fail: float | None = None
+
+
+class FilterAuditPolicy(BaseModel):
+    """Threshold policy for filter row-drop checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_drop_ratio_warn: float = 0.95
+    max_drop_ratio_fail: float | None = None
+
+
+class FilterCondition(BaseModel):
+    """Single conjunctive predicate inside a filter node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str
+    op: FilterOp
+    value: Any = None
+
+    @model_validator(mode="after")
+    def _check_value(self) -> FilterCondition:
+        if self.op in ("is_null", "not_null"):
+            return self
+        if self.value is None:
+            msg = f"Filter operator {self.op!r} requires a non-null value"
+            raise ValueError(msg)
+        if self.op == "in" and not isinstance(self.value, list):
+            msg = "Filter operator 'in' requires a list value"
+            raise ValueError(msg)
+        return self
+
+
+class AggregationSpec(BaseModel):
+    """Aggregation specification for groupby nodes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str
+    agg: AggName
+    alias: str
+
+    @field_validator("alias")
+    @classmethod
+    def _check_alias(cls, value: str) -> str:
+        return _validate_identifier(value, "aggregation alias")
+
+
+class SourceNode(BaseModel):
+    """Declares an external input table passed into the pipeline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["source"] = "source"
+    source_name: str | None = None
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    @field_validator("source_name")
+    @classmethod
+    def _check_source_name(cls, value: str | None) -> str | None:
+        if value is not None:
+            return _validate_identifier(value, "source_name")
+        return value
+
+    def inputs(self) -> list[str]:
+        return []
+
+    @property
+    def binding_name(self) -> str:
+        return self.source_name or self.id
+
+
+class JoinNode(BaseModel):
+    """Multi-table join node with explicit audit policy and sign-off records."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["join"] = "join"
+    left: str
+    right: str
+    left_on: list[str] = Field(min_length=1)
+    right_on: list[str] = Field(min_length=1)
+    how: JoinHow = "left"
+    suffixes: tuple[str, str] | None = None
+    audit: JoinAuditPolicy = Field(default_factory=JoinAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    @model_validator(mode="after")
+    def _check_keys(self) -> JoinNode:
+        if len(self.left_on) != len(self.right_on):
+            msg = "left_on and right_on must have the same length"
+            raise ValueError(msg)
+        return self
+
+    def inputs(self) -> list[str]:
+        return [self.left, self.right]
+
+    @property
+    def effective_suffixes(self) -> tuple[str, str]:
+        return self.suffixes if self.suffixes is not None else ("_left", "_right")
+
+
+class PivotNode(BaseModel):
+    """Pivot table aggregation node surfacing duplicate-key cell aggregation risks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["pivot"] = "pivot"
+    input: str
+    index: list[str] = Field(min_length=1)
+    columns: str
+    values: str
+    aggfunc: AggName = "sum"
+    fill_value: float | None = None
+    audit: PivotAuditPolicy = Field(default_factory=PivotAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class SelectNode(BaseModel):
+    """Column projection and optional rename node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["select"] = "select"
+    input: str
+    columns: list[str] = Field(min_length=1)
+    rename: dict[str, str] = Field(default_factory=dict)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class FilterNode(BaseModel):
+    """Conjunctive row filter node with row-drop auditing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["filter"] = "filter"
+    input: str
+    conditions: list[FilterCondition] = Field(min_length=1)
+    audit: FilterAuditPolicy = Field(default_factory=FilterAuditPolicy)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+class GroupByNode(BaseModel):
+    """Grouped aggregation node producing deterministic sorted keys."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    op: Literal["groupby"] = "groupby"
+    input: str
+    by: list[str] = Field(min_length=1)
+    aggregations: list[AggregationSpec] = Field(min_length=1)
+    audit_signoffs: list[AuditSignOff] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return _validate_identifier(value, "node id")
+
+    def inputs(self) -> list[str]:
+        return [self.input]
+
+
+type PipelineNode = Annotated[
+    SourceNode | JoinNode | PivotNode | SelectNode | FilterNode | GroupByNode,
+    Field(discriminator="op"),
+]
+
+
+class PipelineSpec(BaseModel):
+    """Validated, Git-committable DAG pipeline specification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    version: int = 1
+    nodes: list[PipelineNode] = Field(min_length=1)
+    output: str
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        return _validate_identifier(value, "pipeline name")
+
+    @model_validator(mode="after")
+    def _validate_dag(self) -> PipelineSpec:
+        seen: dict[str, PipelineNode] = {}
+        for node in self.nodes:
+            if node.id in seen:
+                msg = f"Duplicate node id: {node.id!r}"
+                raise ValueError(msg)
+            seen[node.id] = node
+
+        for node in self.nodes:
+            for upstream in node.inputs():
+                if upstream not in seen:
+                    msg = f"Node {node.id!r} references missing upstream node {upstream!r}"
+                    raise ValueError(msg)
+
+        if self.output not in seen:
+            msg = f"Output node {self.output!r} does not exist in pipeline"
+            raise ValueError(msg)
+
+        # Reject cycles using Kahn's topological sort.
+        self._compute_topological_order(seen)
+        return self
+
+    def node_map(self) -> dict[str, PipelineNode]:
+        """Returns a mapping from node id to node specification."""
+        return {node.id: node for node in self.nodes}
+
+    def source_nodes(self) -> list[SourceNode]:
+        """Returns declared source nodes in specification order."""
+        return [node for node in self.nodes if isinstance(node, SourceNode)]
+
+    def topological_order(self) -> list[PipelineNode]:
+        """Returns pipeline nodes in deterministic topological execution order."""
+        return self._compute_topological_order(self.node_map())
+
+    def _compute_topological_order(self, node_by_id: dict[str, PipelineNode]) -> list[PipelineNode]:
+        indegree: dict[str, int] = {node.id: 0 for node in self.nodes}
+        dependents: dict[str, list[str]] = {node.id: [] for node in self.nodes}
+
+        for node in self.nodes:
+            unique_inputs = dict.fromkeys(node.inputs())
+            for upstream in unique_inputs:
+                indegree[node.id] += 1
+                dependents[upstream].append(node.id)
+
+        ready = deque(node.id for node in self.nodes if indegree[node.id] == 0)
+        ordered: list[PipelineNode] = []
+
+        while ready:
+            current = ready.popleft()
+            ordered.append(node_by_id[current])
+            for nxt in dependents[current]:
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    ready.append(nxt)
+
+        if len(ordered) != len(self.nodes):
+            msg = "Pipeline DAG contains a cycle"
+            raise ValueError(msg)
+        return ordered
+
+    def spec_hash(self) -> str:
+        """Computes a deterministic SHA-256 hex digest of the canonical JSON spec."""
+        canonical = json.dumps(
+            self.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def with_signoff(self, node_id: str, signoff: AuditSignOff) -> PipelineSpec:
+        """Returns a copy of this spec with `signoff` recorded (replacing same-check entry)."""
+        updated_nodes: list[PipelineNode] = []
+        found = False
+        for node in self.nodes:
+            if node.id == node_id:
+                found = True
+                kept = [s for s in node.audit_signoffs if s.check != signoff.check]
+                kept.append(signoff)
+                updated_nodes.append(node.model_copy(update={"audit_signoffs": kept}))
+            else:
+                updated_nodes.append(node)
+        if not found:
+            msg = f"Node {node_id!r} does not exist in pipeline"
+            raise KeyError(msg)
+        return self.model_copy(update={"nodes": updated_nodes})

@@ -1,5 +1,10 @@
 //! Core Arrow-native execution, profiling, and auditing primitives for `dagwrangler`.
 
+pub mod audit;
+pub mod error;
+pub mod key;
+pub mod ops;
+
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use rayon::prelude::*;
@@ -35,9 +40,71 @@ pub fn summarize_batches(schema: &Schema, batches: &[RecordBatch]) -> TableSumma
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int64Array, StringArray};
+    use crate::audit::{audit_join, audit_pivot, JoinHow};
+    use crate::ops::{
+        execute_filter, execute_groupby, execute_join, execute_pivot, execute_select, AggFunc,
+        FilterConditionSpec, GroupAggSpec,
+    };
+    use arrow_array::{Float64Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field};
+    use serde_json::json;
     use std::sync::Arc;
+
+    fn sample_orders() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("user_id", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("amount", DataType::Float64, false),
+            Field::new("created_at", DataType::Utf8, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    Some("u1"),
+                    Some("u1"),
+                    Some("u2"),
+                    Some("guest_1"),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec!["US", "EU", "US", "US", "EU"])),
+                Arc::new(Float64Array::from(vec![10.0, 20.0, 30.0, 40.0, 5.0])),
+                Arc::new(StringArray::from(vec!["d1", "d2", "d3", "d4", "d5"])),
+            ],
+        )
+        .expect("valid orders")
+    }
+
+    fn sample_users(duplicate_u1: bool) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Utf8, false),
+            Field::new("tier", DataType::Utf8, false),
+            Field::new("created_at", DataType::Utf8, false),
+        ]));
+        if duplicate_u1 {
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vec!["u1", "u1", "u2"])),
+                    Arc::new(StringArray::from(vec!["pro", "vip", "free"])),
+                    Arc::new(StringArray::from(vec!["u_d1", "u_d1b", "u_d2"])),
+                ],
+            )
+            .expect("valid users dup")
+        } else {
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vec!["u1", "u2", "u3"])),
+                    Arc::new(StringArray::from(vec!["pro", "free", "ent"])),
+                    Arc::new(StringArray::from(vec!["u_d1", "u_d2", "u_d3"])),
+                ],
+            )
+            .expect("valid users")
+        }
+    }
 
     #[test]
     fn reports_core_version() {
@@ -46,27 +113,204 @@ mod tests {
 
     #[test]
     fn summarizes_record_batches() {
+        let batch = sample_orders();
+        let summary = summarize_batches(batch.schema().as_ref(), &[batch]);
+        assert_eq!(summary.num_rows, 5);
+        assert_eq!(summary.num_columns, 5);
+    }
+
+    #[test]
+    fn audits_join_orphans_collisions_and_expansion() {
+        let orders = sample_orders();
+        let users = sample_users(false);
+        let keys = vec!["user_id".to_string()];
+
+        let clean = audit_join(&orders, &users, &keys, &keys, JoinHow::Left).expect("audit");
+        assert_eq!(clean.left_rows, 5);
+        assert_eq!(clean.output_rows, 5);
+        assert!((clean.row_expansion_ratio - 1.0).abs() < 1e-9);
+        assert_eq!(clean.orphan_left_count, 2);
+        assert_eq!(clean.orphan_left_samples, vec!["NULL", "guest_1"]);
+        assert_eq!(clean.orphan_right_count, 1);
+        assert_eq!(clean.orphan_right_samples, vec!["u3"]);
+        assert_eq!(clean.detected_cardinality, "m:1");
+        assert_eq!(clean.column_collisions, vec!["created_at"]);
+
+        let dup_users = sample_users(true);
+        let exploded =
+            audit_join(&orders, &dup_users, &keys, &keys, JoinHow::Left).expect("audit dup");
+        assert_eq!(exploded.output_rows, 7);
+        assert!((exploded.row_expansion_ratio - 1.4).abs() < 1e-9);
+        assert_eq!(exploded.detected_cardinality, "m:m");
+        assert_eq!(exploded.right_duplicate_key_count, 1);
+        assert_eq!(
+            exploded.right_duplicate_samples,
+            vec![("u1".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn executes_join_modes_with_suffixes_and_nullability() {
+        let orders = sample_orders();
+        let users = sample_users(false);
+        let keys = vec!["user_id".to_string()];
+
+        let left_joined =
+            execute_join(&orders, &users, &keys, &keys, JoinHow::Left, "_ord", "_usr")
+                .expect("left join");
+        assert_eq!(left_joined.num_rows(), 5);
+        assert!(left_joined.schema().index_of("created_at_ord").is_ok());
+        assert!(left_joined.schema().index_of("created_at_usr").is_ok());
+        assert!(left_joined
+            .schema()
+            .field_with_name("tier")
+            .unwrap()
+            .is_nullable());
+
+        let inner_joined = execute_join(
+            &orders,
+            &users,
+            &keys,
+            &keys,
+            JoinHow::Inner,
+            "_ord",
+            "_usr",
+        )
+        .expect("inner join");
+        assert_eq!(inner_joined.num_rows(), 3);
+
+        let right_joined = execute_join(
+            &orders,
+            &users,
+            &keys,
+            &keys,
+            JoinHow::Right,
+            "_ord",
+            "_usr",
+        )
+        .expect("right join");
+        assert_eq!(right_joined.num_rows(), 4);
+
+        let outer_joined = execute_join(
+            &orders,
+            &users,
+            &keys,
+            &keys,
+            JoinHow::Outer,
+            "_ord",
+            "_usr",
+        )
+        .expect("outer join");
+        assert_eq!(outer_joined.num_rows(), 6);
+    }
+
+    #[test]
+    fn audits_and_executes_pivot() {
+        let orders = sample_orders();
         let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("name", DataType::Utf8, false),
+            Field::new("tier", DataType::Utf8, false),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("amount", DataType::Float64, false),
         ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+        let dup_batch = RecordBatch::try_new(
+            schema,
             vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(StringArray::from(vec!["pro", "pro", "free"])),
+                Arc::new(StringArray::from(vec!["US", "US", "EU"])),
+                Arc::new(Float64Array::from(vec![10.0, 15.0, 20.0])),
             ],
         )
         .expect("valid batch");
 
-        let summary = summarize_batches(schema.as_ref(), &[batch]);
+        let paudit = audit_pivot(&dup_batch, &["tier".into()], "region", "amount").expect("audit");
+        assert_eq!(paudit.duplicate_cell_count, 1);
         assert_eq!(
-            summary,
-            TableSummary {
-                num_rows: 3,
-                num_columns: 2,
-                column_names: vec!["id".to_string(), "name".to_string()],
-            }
+            paudit.duplicate_cell_samples,
+            vec![("pro | US".to_string(), 2)]
         );
+
+        let pivoted = execute_pivot(
+            &dup_batch,
+            &["tier".into()],
+            "region",
+            "amount",
+            AggFunc::Sum,
+            Some(0.0),
+        )
+        .expect("pivot");
+        assert_eq!(pivoted.num_rows(), 2);
+        assert_eq!(
+            pivoted
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["tier", "EU", "US"]
+        );
+        let us_col = pivoted
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(us_col.value(0), 0.0);
+        assert_eq!(us_col.value(1), 25.0);
+
+        // Sanity check pivot audit on sample_orders
+        let o_audit = audit_pivot(&orders, &["user_id".into()], "region", "amount").expect("ok");
+        assert_eq!(o_audit.duplicate_cell_count, 0);
+    }
+
+    #[test]
+    fn executes_filter_select_and_groupby() {
+        let orders = sample_orders();
+        let (filtered, fmetrics) = execute_filter(
+            &orders,
+            &[FilterConditionSpec {
+                column: "amount".into(),
+                op: ">=".into(),
+                value: Some(json!(20.0)),
+            }],
+        )
+        .expect("filter");
+        assert_eq!(fmetrics.input_rows, 5);
+        assert_eq!(fmetrics.output_rows, 3);
+        assert_eq!(fmetrics.dropped_rows, 2);
+        assert!((fmetrics.drop_ratio - 0.4).abs() < 1e-9);
+
+        let selected = execute_select(
+            &filtered,
+            &["region".into(), "amount".into()],
+            &[("amount".into(), "gross_amount".into())],
+        )
+        .expect("select");
+        assert_eq!(selected.num_columns(), 2);
+        assert!(selected.schema().index_of("gross_amount").is_ok());
+
+        let grouped = execute_groupby(
+            &orders,
+            &["region".into()],
+            &[
+                GroupAggSpec {
+                    column: "amount".into(),
+                    agg: AggFunc::Sum,
+                    alias: "total_amount".into(),
+                },
+                GroupAggSpec {
+                    column: "order_id".into(),
+                    agg: AggFunc::Count,
+                    alias: "order_count".into(),
+                },
+            ],
+        )
+        .expect("groupby");
+        assert_eq!(grouped.num_rows(), 2);
+        let total_col = grouped
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(total_col.value(0), 25.0);
+        assert_eq!(total_col.value(1), 80.0);
     }
 }

@@ -1,0 +1,52 @@
+name: orders_enrichment
+version: 1
+nodes:
+  - id: orders
+    op: source
+  - id: users
+    op: source
+  - id: join_orders_users
+    op: join
+    left: orders
+    right: users
+    left_on:
+      - user_id
+    right_on:
+      - user_id
+    how: left
+    suffixes:
+      - _order
+      - _user
+    audit:
+      expected_cardinality: m:1
+      max_expansion_warn: 1.05
+      max_expansion_fail: 2.0
+      max_orphan_left_warn: 0.0
+      allow_column_collisions: false
+    audit_signoffs:
+      - check: orphan_keys_left
+        observed: 0.20
+        max_allowed: 0.25
+        reason: Guest checkout orders legitimately lack a user_id record
+        signed_at: "2026-12-24T02:15:00Z"
+  - id: completed_orders
+    op: filter
+    input: join_orders_users
+    conditions:
+      - column: amount
+        op: ">"
+        value: 0
+    audit:
+      max_drop_ratio_warn: 0.90
+  - id: revenue_by_tier_region
+    op: pivot
+    input: completed_orders
+    index:
+      - tier
+    columns: region
+    values: amount
+    aggfunc: sum
+    fill_value: 0.0
+    audit:
+      max_duplicate_cell_warn: 0.0
+output: revenue_by_tier_region
