@@ -15,6 +15,22 @@ See [docs/DESIGN.md](./docs/DESIGN.md) for the full architecture and product des
 - **Tiered Audit Gates & Drift-Invalidated Sign-Offs**: `Pass` / `Warn` / `Fail` gates for silent data risks. Warned steps require fixing or an explicit YAML sign-off with metric bounds (`observed`, `max_allowed`, `reason`, `timestamp`); if new data drifts past the bound, the sign-off automatically invalidates.
 - **Adaptive Execution**: Full exact computation in Rust below a configurable row threshold (e.g., 500k rows); fast sampled previews with a clear `Sampled` indicator above the threshold, with mandatory full-data auditing before verification, sign-off, or code export.
 
+## UI Vision
+
+> Conceptual mockups illustrating the planned IDE-agnostic Data Wrangler–style 3-column workbench (minor code/text snippets in the mockups are illustrative).
+
+### Light IDE Workbench (`Data Grid` Tab)
+
+![dagwrangler light Data Wrangler workbench](./docs/assets/workbench-light.jpg)
+
+### Dark Theme & Live Join Diff Preview
+
+![dagwrangler dark theme active join preview](./docs/assets/workbench-dark.jpg)
+
+### Expanded `DAG Diagram` Tab
+
+![dagwrangler DAG Diagram view tab](./docs/assets/diagram-view.jpg)
+
 ## Repository Structure
 
 ```text
