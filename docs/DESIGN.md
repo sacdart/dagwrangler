@@ -19,9 +19,10 @@ Data analysts and engineers frequently explore messy multi-table transforms in n
    - Owns high-throughput execution, column profiling, hash-based join/pivot auditing, orphan/duplicate sample collection, and controlled expression parsing/validation.
 2. **Python Orchestration & Compiler (`src/dagwrangler/`)**
    - Manages Pydantic-backed YAML/JSON pipeline specifications (`spec/`), Arrow interop (`engine/interop.py`), audit gate policy & sign-off persistence (`audit/`), pluggable multi-target compilers (`compiler/`), and `anywidget` bindings (`widget/`).
-3. **Interactive Notebook Widget (`frontend/`)**
-   - React 19 + TypeScript + Vite library bundle (`widget.js` / `widget.css`) embedded into Jupyter, VS Code, and Colab via `anywidget`.
-   - Uses `@xyflow/react` for the multi-table DAG canvas and communicates specs/audit summaries over synced traitlets.
+3. **Interactive Workbench Frontend (`frontend/`)**
+   - React 19 + TypeScript + Vite library bundle (`widget.js` / `widget.css`) with zero VS Code Webview API lock-in.
+   - Communicates with Python through a thin **Transport Adapter** (`AnyWidgetTransport` for embedded notebook hosts, plus optional `LocalWebSocketTransport` for standalone browser or CLI launch).
+   - Uses `@xyflow/react` for the multi-table DAG diagram view and communicates specs/audit summaries over synced messages/traitlets.
 
 ## 3. Notebook API & UI Layout
 
@@ -30,9 +31,14 @@ Data analysts and engineers frequently explore messy multi-table transforms in n
   w = dw.open({"orders": df_orders, "users": df_users}, spec="pipeline.yaml")
   ```
 - **Universal Arrow Inputs**: Accepts `pandas.DataFrame`, `polars.DataFrame`, `pyarrow.Table`, `duckdb.DuckDBPyRelation`, or any object implementing `__arrow_c_stream__`.
-- **Top-Bottom Split Workbench**:
-  - **Top pane**: Interactive multi-table DAG canvas (Power Query Diagram View) with per-node `Pass` / `Warn` / `Fail` badges and row-count/expansion indicators.
-  - **Bottom pane**: Selected node workbench featuring data grid preview, column distribution profiles, audit diagnostics with offending key samples, and live compiled code preview.
+- **Data Wrangler–Style 3-Column IDE Workbench**:
+  - **Left sidebar**: Searchable `Operations` catalog and active operator parameter form (with live inline grid diff preview on Apply/Discard) stacked above the ordered `Cleaning Steps` / `Pipeline Steps` history with per-step `Pass` / `Warn` / `Fail` dots.
+  - **Center main area (Data Grid as hero)**: Slim collapsible DAG lineage strip above a high-density data grid with inline column-header histograms, distinct/missing stats, and preview diff highlighting; center view tabs switch seamlessly between `Data Grid` and the expanded `DAG Diagram` canvas (`@xyflow/react`); a collapsible bottom `Code Preview` drawer displays live target code diffs (`pandas` | `polars` | `duckdb-sql` | `duckdb-py`).
+  - **Right inspector sidebar**: Tabbed `Audit` / `Summary` inspector showing step audit findings, sample offending keys, inline drift-bounded YAML sign-off controls, and selected-column summary statistics.
+- **Cross-IDE Portability & Host Theming**:
+  - **Notebook hosts (zero IDE plugins required)**: Because `frontend/` is standard ESM bundled via `anywidget` (no VS Code–specific extension API dependency), the same workbench runs natively in **VS Code, Cursor, JupyterLab, PyCharm / DataSpell, Marimo, and Google Colab**.
+  - **Non-notebook IDEs & full-screen pop-out**: Abstracting kernel messaging behind the Transport Adapter enables an optional standalone local browser mode (`dw.open(..., mode="browser")` or CLI `dagwrangler open pipeline.yaml`) plus an in-widget pop-out button so users in **PyCharm `.py` scripts, Neovim, Zed, Spyder, or plain terminals** get the exact same 3-column workbench.
+  - **Adaptive Light/Dark Theming & Narrow-Pane Support**: Semantic CSS design tokens map host variables (`--vscode-*`, `--jp-*`, or `prefers-color-scheme`) with an explicit `Auto / Light / Dark` toolbar override, and sidebars collapse cleanly in narrow notebook panes.
 - **Dual-Channel Outputs & Export**:
   - In-UI buttons for **Save YAML**, **Export Code**, and **Copy Code**.
   - Programmatic notebook methods: `w.result()`, `w.audit_report()`, `w.save_spec()`, and `w.export_py()` (plus target selection for `pandas`, `polars`, `duckdb-sql`, and `duckdb-py`).
