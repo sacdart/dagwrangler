@@ -108,3 +108,55 @@ Verified pipelines compile into clean, zero-dependency artifacts across four tar
 - Below the configurable row threshold (default: `500,000` rows), the Rust/`rayon` core runs **exact full-table** execution and auditing interactively.
 - Above the threshold, interactive edits automatically switch to **sampled preview** and prominently display a `Sampled` badge in the UI to prevent mistaking approximate metrics for final checks.
 - Marking a pipeline `Verified`, recording a sign-off, or compiling/exporting code **always requires a passing full-table audit**.
+
+## 8. Phase 3 Architecture & Roadmap
+
+Following the Phase 2B end-to-end workbench milestone, Phase 3 deepens production data readiness, multi-table preview fidelity, engine scalability, and standalone audit ergonomics across four focused tracks.
+
+### Phase 3A — Standalone Audit Guardrails & AI-Agent Workflow
+Make the **audit engine + drift-invalidated YAML sign-off** usable directly from Python scripts, CI pipelines, and AI coding agents without launching the UI or writing a full DAG spec first:
+
+- **Programmatic single-step audit API**: Expose `dw.audit_join`, `dw.audit_pivot`, `dw.audit_cast`, `dw.audit_fillna`, `dw.audit_regex`, `dw.audit_window`, and `dw.audit_deduplicate` over Arrow C Data Interface inputs (`pandas`, `polars`, `pyarrow`, `duckdb`). Return structured audit reports offering `.is_ok`, `.raise_for_status()`, `.to_dict()`, and `.to_markdown()`.
+- **Generic transform probe (`dw.audit_transform(before, after, keys=...)`)**: Let scripts or AI agents validate arbitrary Python/SQL transformations by surfacing row-count deltas, primary-key uniqueness regressions, newly introduced nulls, and numeric distribution shifts.
+- **Machine-readable CLI extensions**:
+  - `dagwrangler audit <spec.yaml> --source ... --format json|markdown`: Emit structured findings, sample offending keys, and actionable `suggested_fixes`, with explicit exit codes (`0` = verified, `2` = warn / sign-off required, `3` = fail).
+  - `dagwrangler signoff <spec.yaml> --node ... --check ... --max-allowed ... --reason "..."`: Persist human-approved drift bounds directly into the Git-tracked YAML spec.
+- **Optional MCP Server (`dagwrangler[mcp]`)**: Expose `profile_tables`, `validate_spec`, `audit_pipeline`, `record_signoff`, and `compile_pipeline` so AI coding agents can run a closed loop: generate spec -> inspect audit samples and self-correct -> collect human sign-off -> export zero-dependency code verified by CI spec-hash sync.
+
+### Phase 3B — Temporal Types & Production Operator Completeness
+Close the highest-impact gaps required for real-world business tables:
+
+- **End-to-end Arrow temporal types (`Date32` / `Date64` / `Timestamp`)**:
+  - Extend `KeyValue` in `crates/dagwrangler-core/src/key.rs` with `Date(i32)` and UTC microsecond-normalized `Timestamp(i64)` so joins, pivots, groupbys, filters, and window sorts handle temporal keys natively.
+  - Add `kind: "temporal"` profiling with time-bucketed histograms and ISO-8601 `min`/`max` in `crates/dagwrangler-core/src/profile.rs`.
+  - Extend `CastTarget` with `"date"` and `"timestamp"`, reusing cast auditing to catch silent coercion nulls across `pandas`, `polars`, and DuckDB.
+- **High-frequency operators with built-in audits and 4-target parity**:
+  - `union` (`mode: "strict" | "diagonal"`): Audit multi-table schema and dtype drift before concatenation.
+  - `deduplicate` (`subset`, `order_by`, `keep: "first" | "last"`): Audit `dedup_drop_ratio` and flag non-deterministic deduplication when `order_by` is omitted or tied rows carry conflicting non-key values.
+  - `sort` (`by`, `descending`, `nulls_last: bool = True`): Guarantee identical `nulls_last` semantics across Rust and all compiled targets.
+- **Controlled expression date functions**: Add `parse_date`, `date_trunc`, `date_part`, `date_diff`, and `format_date` to the Rust expression AST (`expr.rs`) and multi-target expression compiler (`compiler/expr.py`), verified by 5-engine parity tests.
+
+### Phase 3C — DAG-Aware Multi-Table Sampling
+Eliminate false orphan keys caused by uniform `slice(0, N)` head truncation across differently sorted tables:
+
+- **DAG-aware sampling planner (`src/dagwrangler/engine/sampling.py`)**:
+  - **Dimension preservation**: Leave tables at or below `sample_threshold` in full rather than truncating small lookup/dimension tables (such as `users` or `products`).
+  - **Join-key–aligned semi-join sampling**: When both sides of a join exceed `sample_threshold`, deterministically sample the primary left/fact table, extract its distinct key set, and filter the right table in Rust via a single-pass `filter_by_key_set` primitive (retaining a small unmatched sample for right-orphan visibility).
+- **Transparent sampling metadata**: Extend `PipelineAuditReport` with per-source `sampling_summary` (`strategy`: `full | head | semi_join`, `raw_rows`, `sampled_rows`) and surface it in the UI `Sampled` badge. Mandatory `force_full=True` full-table execution continues to gate `Verified`, sign-offs, and code export.
+
+### Phase 3D — Pluggable Execution Backends & Rust Core Boundary
+Keep the Rust core sharp and maintainable instead of duplicating a full analytical query engine:
+
+- **Clear long-term Rust core focus**: Concentrate `crates/dagwrangler-core` on its highest-leverage differentiators—safe controlled expression AST parsing/validation, zero-copy parallel column profiling, audit probes with offending-sample extraction, and zero-dependency default execution for interactive tables.
+- **`ExecutionBackend` abstraction (`src/dagwrangler/engine/backends.py`)**: Expose `backend="auto" | "rust" | "duckdb"` in `run_pipeline` and `dw.open`:
+  - `RustArrowBackend` (default): Zero extra runtime dependencies and low-latency interactive previews for tables fitting comfortably in memory.
+  - `DuckDBBackend` (optional): Reuse the existing DuckDB compiler over the Arrow C Data Interface for multi-million-row spill-to-disk execution and pushed-down aggregate audit queries, verified against `RustArrowBackend` by cross-backend parity tests.
+
+### Delivery Sequence
+
+| Phase | Focus | Primary Value |
+| --- | --- | --- |
+| **Phase 3A** | Standalone audit guardrails + Agent CLI / MCP | Smallest scope; immediately differentiates `dagwrangler` for scripts, CI, and AI coding agents |
+| **Phase 3B** | `Date`/`Timestamp` + `union` / `deduplicate` / `sort` + date functions | Unlocks real-world business tables across all engines |
+| **Phase 3C** | DAG-aware multi-table sampling & provenance | Eliminates false join orphans during large-table interactive previews |
+| **Phase 3D** | Pluggable `ExecutionBackend` + `DuckDBBackend` | Scales to multi-million-row tables while keeping the Rust core lean and focused |
