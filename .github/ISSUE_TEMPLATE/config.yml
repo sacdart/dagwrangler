@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Live Documentation
+    url: https://sacdart.github.io/dagwrangler/
+    about: Read the User Guide, operator/YAML spec reference, audit gates, fx expressions, and API/CLI docs.
+  - name: Private Security Advisory
+    url: https://github.com/sacdart/dagwrangler/security/advisories/new
+    about: Report security vulnerabilities privately instead of opening a public issue.
