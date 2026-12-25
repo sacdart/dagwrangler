@@ -1,5 +1,11 @@
 # dagwrangler
 
+[![PyPI](https://img.shields.io/pypi/v/dagwrangler)](https://pypi.org/project/dagwrangler/)
+[![Python](https://img.shields.io/pypi/pyversions/dagwrangler)](https://pypi.org/project/dagwrangler/)
+[![CI](https://github.com/sacdart/dagwrangler/actions/workflows/ci.yml/badge.svg)](https://github.com/sacdart/dagwrangler/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-indigo)](https://sacdart.github.io/dagwrangler/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+
 `dagwrangler` bridges the gap between **interactive notebook exploration** and **reviewable data engineering**.
 
 Rather than hiding transformations inside black-box UI state or leaving analysts to catch silent data bugs by eye, it turns every multi-table join, pivot, and data-wrangling step into an audited, reproducible DAG node—surfacing **row-expansion ratios, orphan keys, duplicate-key aggregations, and column collisions** before they corrupt downstream work—and compiles the verified pipeline into clean, human-readable **pandas**, **polars**, or **DuckDB** code you can commit straight to Git.
@@ -14,6 +20,22 @@ See [docs/DESIGN.md](./docs/DESIGN.md) for the full architecture and product des
   - **IDE-Agnostic Interactive UI (`React` + `TypeScript` + `@xyflow/react`)**: Data Wrangler–style 3-column workbench (Data Grid as hero, left `Operations`/`Cleaning Steps`, right `Audit`/`Summary`, collapsible bottom live code diff drawer, slim DAG lineage strip + `DAG Diagram` tab) running across VS Code/Cursor, JupyterLab, PyCharm/DataSpell, Marimo, and Colab via `anywidget`, with transport abstraction ready for optional standalone browser mode.
 - **Tiered Audit Gates & Drift-Invalidated Sign-Offs**: `Pass` / `Warn` / `Fail` gates for silent data risks. Warned steps require fixing or an explicit YAML sign-off with metric bounds (`observed`, `max_allowed`, `reason`, `timestamp`); if new data drifts past the bound, the sign-off automatically invalidates.
 - **Adaptive Execution**: Full exact computation in Rust below a configurable row threshold (e.g., 500k rows); fast sampled previews with a clear `Sampled` indicator above the threshold, with mandatory full-data auditing before verification, sign-off, or code export.
+
+## Documentation
+
+Full searchable docs are published on [GitHub Pages](https://sacdart.github.io/dagwrangler/), or browse directly in GitHub:
+
+| Document | Summary |
+| --- | --- |
+| [Docs Home](./docs/index.md) | Overview, installation, and 60-second quickstart |
+| [User Guide](./docs/guide.md) | End-to-end walkthrough with live workbench screenshots, `semi_join` sampling, sign-offs, backends, code export, CI sync, and troubleshooting |
+| [Operators & YAML Spec](./docs/operators-and-spec.md) | `PipelineSpec` schema and all 15 DAG operators |
+| [Audit Gates & Sign-Offs](./docs/audits-and-signoffs.md) | All built-in audit checks, defaults, and drift auto-invalidation |
+| [Expression Language (`fx`)](./docs/expressions.md) | Safe Rust-parsed syntax and all 22 functions (including date/time & regex) |
+| [Python API, CLI & MCP](./docs/api-and-cli.md) | Public API signatures, CLI subcommands/exit codes, and MCP tools |
+| [Agent & Script Workflow](./docs/AGENT_WORKFLOW.md) | Standalone `dw.audit_*` guardrails and AI-agent MCP loop |
+| [Architecture & Design](./docs/DESIGN.md) | Blueprint and Phase 3 architecture |
+| [Releasing](./docs/RELEASING.md) | Release wheel matrix and PyPI Trusted Publishing |
 
 ## UI Vision
 
