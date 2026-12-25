@@ -33,7 +33,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Pushing a `v*` tag triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which:
+Pushing a `v*` tag triggers [`.github/workflows/release.yml`](https://github.com/sacdart/dagwrangler/blob/main/.github/workflows/release.yml), which:
 
 1. Verifies the tag matches the repo version and builds the frontend widget assets once.
 2. Compiles and smoke-tests all five `cp312-abi3` platform wheels plus the source distribution.

@@ -1,0 +1,65 @@
+site_name: dagwrangler
+site_description: Audited, Rust/Arrow-powered DAG data wrangling in notebooks that compiles to clean pandas, polars, and DuckDB code.
+site_url: https://sacdart.github.io/dagwrangler/
+repo_name: sacdart/dagwrangler
+repo_url: https://github.com/sacdart/dagwrangler
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - User Guide: guide.md
+  - Reference:
+      - Operators & YAML Spec: operators-and-spec.md
+      - Audit Gates & Sign-Offs: audits-and-signoffs.md
+      - Expression Language (fx): expressions.md
+      - Python API, CLI & MCP: api-and-cli.md
+  - Workflows:
+      - Agent & MCP Workflow: AGENT_WORKFLOW.md
+  - Project:
+      - Architecture & Design: DESIGN.md
+      - Releasing: RELEASING.md
