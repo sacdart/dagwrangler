@@ -1,0 +1,420 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish built distributions to PyPI (requires PyPI Trusted Publishing)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Build Frontend Assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag_version = os.environ["TAG_NAME"].removeprefix("v")
+          pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          init_text = Path("src/dagwrangler/__init__.py").read_text()
+          match = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+          assert match, "Could not find __version__ in src/dagwrangler/__init__.py"
+          init_ver = match.group(1)
+
+          assert tag_version == pyproject_ver == cargo_ver == init_ver, (
+              f"Version mismatch: tag={tag_version}, pyproject={pyproject_ver}, "
+              f"cargo={cargo_ver}, __init__={init_ver}"
+          )
+          print(f"Verified consistent release version: {tag_version}")
+          PY
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Frontend typecheck
+        run: pnpm --dir frontend typecheck
+
+      - name: Frontend tests
+        run: pnpm --dir frontend test
+
+      - name: Build widget frontend assets
+        run: pnpm --dir frontend build
+
+      - name: Verify built widget assets
+        run: |
+          test -s src/dagwrangler/static/widget.js
+          test -s src/dagwrangler/static/widget.css
+
+      - name: Upload widget assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: widget-assets
+          path: |
+            src/dagwrangler/static/widget.js
+            src/dagwrangler/static/widget.css
+          if-no-files-found: error
+
+  linux:
+    name: Wheel Linux (${{ matrix.platform.target }})
+    needs: frontend
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-22.04
+            target: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download widget assets
+        uses: actions/download-artifact@v4
+        with:
+          name: widget-assets
+          path: src/dagwrangler/static
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist -i python3.12
+          manylinux: "2_28"
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Verify wheel contents and smoke test
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          assert "cp312-abi3-" in whl, f"Expected abi3 wheel tag, got {whl}"
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+          required = {
+              "dagwrangler/static/widget.js",
+              "dagwrangler/static/widget.css",
+              "dagwrangler/_core.abi3.so",
+          }
+          missing = required - names
+          assert not missing, f"Missing files in {whl}: {sorted(missing)}"
+          print(f"Verified contents of {whl}")
+          PY
+          python3 -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/smoke-venv/bin/pip" install dist/*.whl
+          (
+            cd "$RUNNER_TEMP"
+            "$RUNNER_TEMP/smoke-venv/bin/python" -c '
+          import pandas as pd
+          import dagwrangler as dw
+          from dagwrangler.widget import STATIC_DIR
+          assert dw.__version__ == dw.core_version()
+          assert (STATIC_DIR / "widget.js").stat().st_size > 0
+          assert (STATIC_DIR / "widget.css").stat().st_size > 0
+          orders = pd.DataFrame({"order_id": [1, 2], "user_id": ["u1", "guest"]})
+          users = pd.DataFrame({"user_id": ["u1"], "tier": ["pro"]})
+          report = dw.audit_join(orders, users, left_on="user_id", how="left")
+          assert report.status == "warn"
+          print("Wheel smoke test passed:", dw.__version__)
+          '
+            "$RUNNER_TEMP/smoke-venv/bin/dagwrangler" --help
+          )
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.platform.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  macos:
+    name: Wheel macOS (${{ matrix.platform.target }})
+    needs: frontend
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: macos-latest
+            target: aarch64
+          - runner: macos-15-intel
+            target: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download widget assets
+        uses: actions/download-artifact@v4
+        with:
+          name: widget-assets
+          path: src/dagwrangler/static
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist -i python3.12
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Verify wheel contents and smoke test
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          assert "cp312-abi3-" in whl, f"Expected abi3 wheel tag, got {whl}"
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+          required = {
+              "dagwrangler/static/widget.js",
+              "dagwrangler/static/widget.css",
+              "dagwrangler/_core.abi3.so",
+          }
+          missing = required - names
+          assert not missing, f"Missing files in {whl}: {sorted(missing)}"
+          print(f"Verified contents of {whl}")
+          PY
+          python3 -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/smoke-venv/bin/pip" install dist/*.whl
+          (
+            cd "$RUNNER_TEMP"
+            "$RUNNER_TEMP/smoke-venv/bin/python" -c '
+          import pandas as pd
+          import dagwrangler as dw
+          from dagwrangler.widget import STATIC_DIR
+          assert dw.__version__ == dw.core_version()
+          assert (STATIC_DIR / "widget.js").stat().st_size > 0
+          assert (STATIC_DIR / "widget.css").stat().st_size > 0
+          orders = pd.DataFrame({"order_id": [1, 2], "user_id": ["u1", "guest"]})
+          users = pd.DataFrame({"user_id": ["u1"], "tier": ["pro"]})
+          report = dw.audit_join(orders, users, left_on="user_id", how="left")
+          assert report.status == "warn"
+          print("Wheel smoke test passed:", dw.__version__)
+          '
+            "$RUNNER_TEMP/smoke-venv/bin/dagwrangler" --help
+          )
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.platform.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  windows:
+    name: Wheel Windows (x64)
+    needs: frontend
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download widget assets
+        uses: actions/download-artifact@v4
+        with:
+          name: widget-assets
+          path: src/dagwrangler/static
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --out dist -i python3.12
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Verify wheel contents and smoke test
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          assert "cp312-abi3-" in whl, f"Expected abi3 wheel tag, got {whl}"
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+          required = {
+              "dagwrangler/static/widget.js",
+              "dagwrangler/static/widget.css",
+              "dagwrangler/_core.abi3.pyd",
+          }
+          missing = required - names
+          assert not missing, f"Missing files in {whl}: {sorted(missing)}"
+          print(f"Verified contents of {whl}")
+          PY
+          python -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/Scripts/pip.exe" install --upgrade pip
+          "$RUNNER_TEMP/smoke-venv/Scripts/pip.exe" install dist/*.whl
+          (
+            cd "$RUNNER_TEMP"
+            "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -c '
+          import pandas as pd
+          import dagwrangler as dw
+          from dagwrangler.widget import STATIC_DIR
+          assert dw.__version__ == dw.core_version()
+          assert (STATIC_DIR / "widget.js").stat().st_size > 0
+          assert (STATIC_DIR / "widget.css").stat().st_size > 0
+          orders = pd.DataFrame({"order_id": [1, 2], "user_id": ["u1", "guest"]})
+          users = pd.DataFrame({"user_id": ["u1"], "tier": ["pro"]})
+          report = dw.audit_join(orders, users, left_on="user_id", how="left")
+          assert report.status == "warn"
+          print("Wheel smoke test passed:", dw.__version__)
+          '
+            "$RUNNER_TEMP/smoke-venv/Scripts/dagwrangler.exe" --help
+          )
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Build Source Distribution
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download widget assets
+        uses: actions/download-artifact@v4
+        with:
+          name: widget-assets
+          path: src/dagwrangler/static
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+
+      - name: Verify sdist contents
+        run: |
+          python3 - <<'PY'
+          import glob, tarfile
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0]) as tf:
+              names = tf.getnames()
+          for suffix in (
+              "src/dagwrangler/static/widget.js",
+              "src/dagwrangler/static/widget.css",
+          ):
+              assert any(n.endswith(suffix) for n in names), f"Missing {suffix} in {sdists[0]}"
+          print(f"Verified contents of {sdists[0]}")
+          PY
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [linux, macos, windows, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "wheels-*"
+          merge-multiple: true
+          path: dist
+
+      - name: Download sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [linux, macos, windows, sdist]
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/dagwrangler
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "wheels-*"
+          merge-multiple: true
+          path: dist
+
+      - name: Download sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+      - name: Publish distributions via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

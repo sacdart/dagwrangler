@@ -42,7 +42,7 @@ jobs:
         run: cargo clippy -p dagwrangler-core --all-targets -- -D warnings
 
       - name: Rust clippy (python bindings)
-        run: cargo clippy -p dagwrangler-py --lib --features extension-module -- -D warnings
+        run: cargo clippy -p dagwrangler-py --lib --features extension-module,abi3 -- -D warnings
 
       - name: Rust core tests
         run: cargo test -p dagwrangler-core

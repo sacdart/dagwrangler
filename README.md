@@ -71,6 +71,29 @@ dagwrangler/
 └── pyproject.toml
 ```
 
+## Installation
+
+Prebuilt Python 3.12+ (`cp312-abi3`) wheels bundle both the compiled Rust core and the built frontend workbench assets, so no Rust or Node.js toolchain is required for end users:
+
+```bash
+# Core package (Rust/Arrow engine, audit guardrails, pandas compiler, UI workbench)
+pip install dagwrangler
+
+# With optional Polars and DuckDB engines/backends
+pip install "dagwrangler[targets]"
+
+# With JupyterLab and ipykernel
+pip install "dagwrangler[targets,notebook]"
+```
+
+You can also install a platform wheel directly from [GitHub Releases](https://github.com/sacdart/dagwrangler/releases) before or between PyPI releases:
+
+```bash
+pip install https://github.com/sacdart/dagwrangler/releases/download/v0.1.0/<wheel-file>.whl
+```
+
+For maintainer release steps and PyPI Trusted Publishing setup, see [docs/RELEASING.md](./docs/RELEASING.md). For standalone AI-agent/CLI audit workflows, see [docs/AGENT_WORKFLOW.md](./docs/AGENT_WORKFLOW.md).
+
 ## Local Development & Verification
 
 ### Prerequisites
