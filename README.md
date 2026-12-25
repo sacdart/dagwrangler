@@ -67,7 +67,7 @@ dagwrangler/
 │   └── dagwrangler-py/           # PyO3 + pyo3-arrow bindings compiled as dagwrangler._core
 ├── docs/
 │   └── DESIGN.md                 # Architecture and product design blueprint
-├── examples/                     # Example pipelines and notebooks (placeholder)
+├── examples/                     # Example YAML pipelines and quickstart notebook
 ├── frontend/                     # anywidget React + TypeScript + Vite + @xyflow/react frontend
 │   ├── src/
 │   │   ├── types/                # anywidget model TypeScript definitions
@@ -115,6 +115,19 @@ pip install https://github.com/sacdart/dagwrangler/releases/download/v0.1.0/<whe
 ```
 
 For maintainer release steps and PyPI Trusted Publishing setup, see [docs/RELEASING.md](./docs/RELEASING.md). For standalone AI-agent/CLI audit workflows, see [docs/AGENT_WORKFLOW.md](./docs/AGENT_WORKFLOW.md).
+
+## Quickstart Notebook
+
+Try the interactive end-to-end walkthrough in [examples/quickstart.ipynb](./examples/quickstart.ipynb) (requires Python 3.12+):
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/sacdart/dagwrangler/blob/main/examples/quickstart.ipynb)
+
+Or launch it locally in JupyterLab, VS Code, or Cursor:
+
+```bash
+pip install "dagwrangler[targets,notebook]"
+jupyter lab examples/quickstart.ipynb
+```
 
 ## Local Development & Verification
 
