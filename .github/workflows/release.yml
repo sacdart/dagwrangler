@@ -45,7 +45,7 @@ jobs:
           print(f"Verified consistent release version: {tag_version}")
           PY
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
 
