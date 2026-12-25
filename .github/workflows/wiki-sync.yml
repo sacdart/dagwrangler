@@ -1,0 +1,79 @@
+name: Wiki Sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "scripts/build_wiki.py"
+      - ".github/workflows/wiki-sync.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "scripts/build_wiki.py"
+      - ".github/workflows/wiki-sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "wiki-sync"
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and validate Wiki pages
+        run: python3 scripts/build_wiki.py --output /tmp/wiki-preview --check
+
+  sync:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Clone GitHub Wiki repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" wiki_repo; then
+            echo "::error::Initialize the Wiki once by clicking \"Create the first page\" -> \"Save page\" at https://github.com/${GITHUB_REPOSITORY}/wiki, then re-run this workflow."
+            exit 1
+          fi
+
+      - name: Generate Wiki pages from docs/
+        run: |
+          python3 scripts/build_wiki.py \
+            --docs-dir docs \
+            --output wiki_repo \
+            --repo "${GITHUB_REPOSITORY}" \
+            --branch main \
+            --clean-managed \
+            --check
+
+      - name: Commit and push Wiki changes
+        working-directory: wiki_repo
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Wiki is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "docs: sync wiki from docs/ (${GITHUB_SHA::7})"
+          git push origin HEAD
