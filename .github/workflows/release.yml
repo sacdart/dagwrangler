@@ -73,7 +73,7 @@ jobs:
           test -s src/dagwrangler/static/widget.css
 
       - name: Upload widget assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: widget-assets
           path: |
@@ -155,7 +155,7 @@ jobs:
           )
 
       - name: Upload wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-linux-${{ matrix.platform.target }}
           path: dist/*.whl
@@ -234,7 +234,7 @@ jobs:
           )
 
       - name: Upload wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-macos-${{ matrix.platform.target }}
           path: dist/*.whl
@@ -309,7 +309,7 @@ jobs:
           )
 
       - name: Upload wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-windows-x64
           path: dist/*.whl
@@ -351,7 +351,7 @@ jobs:
           PY
 
       - name: Upload sdist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: dist/*.tar.gz
