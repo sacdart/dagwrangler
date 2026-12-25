@@ -10,6 +10,7 @@ import { RightInspector } from "./components/RightInspector";
 import { TopToolbar } from "./components/TopToolbar";
 import { MockTransport } from "./transport";
 import type {
+  BackendPreference,
   CenterView,
   ExpressionValidationResult,
   InspectorTab,
@@ -118,6 +119,13 @@ export function App({ transport, initialTheme = "auto" }: AppProps) {
     [sendAction],
   );
 
+  const handleChangeBackend = useCallback(
+    (backend: BackendPreference) => {
+      void sendAction({ type: "set_backend", backend });
+    },
+    [sendAction],
+  );
+
   const handlePreviewStep = useCallback(
     (node: Record<string, unknown>) => {
       void sendAction({ type: "preview_step", node });
@@ -222,6 +230,7 @@ export function App({ transport, initialTheme = "auto" }: AppProps) {
         rightOpen={rightOpen}
         onToggleLeft={() => setLeftOpen((prev) => !prev)}
         onToggleRight={() => setRightOpen((prev) => !prev)}
+        onChangeBackend={handleChangeBackend}
         onRunFullAudit={handleRunFullAudit}
         onSaveSpec={handleSaveSpec}
         onExportCode={handleExportCode}

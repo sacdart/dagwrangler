@@ -450,7 +450,50 @@ export class MockTransport implements WorkbenchTransport {
       spec_yaml: "name: orders_enrichment\nversion: 1\noutput: pivot_revenue\n",
       selected_node_id: "join_orders_users",
       active_target: "pandas",
+      backend: "rust",
+      requested_backend: "auto",
       sampled: initialSampled,
+      sampling_summary: initialSampled
+        ? {
+            orders: {
+              source_id: "orders",
+              strategy: "head",
+              raw_rows: 124800,
+              sampled_rows: 100000,
+              aligned_with: null,
+              matched_rows: null,
+              unmatched_retained: null,
+            },
+            users: {
+              source_id: "users",
+              strategy: "semi_join",
+              raw_rows: 48200,
+              sampled_rows: 44200,
+              aligned_with: "orders",
+              matched_rows: 44000,
+              unmatched_retained: 200,
+            },
+          }
+        : {
+            orders: {
+              source_id: "orders",
+              strategy: "full",
+              raw_rows: 124800,
+              sampled_rows: 124800,
+              aligned_with: null,
+              matched_rows: null,
+              unmatched_retained: null,
+            },
+            users: {
+              source_id: "users",
+              strategy: "full",
+              raw_rows: 48200,
+              sampled_rows: 48200,
+              aligned_with: null,
+              matched_rows: null,
+              unmatched_retained: null,
+            },
+          },
       is_verified: false,
       elapsed_ms: 14.2,
       summary_counts: { pass: 4, warn: 1, fail: 0, signed_off: 0 },
@@ -601,6 +644,14 @@ export class MockTransport implements WorkbenchTransport {
         file_extension: action.target === "duckdb-sql" ? ".sql" : ".py",
         code: mockCode(action.target, this.state.selected_node_id),
       };
+      this.emit();
+      return { ok: true, state: structuredClone(this.state) };
+    }
+
+    if (action.type === "set_backend") {
+      this.state.requested_backend = action.backend;
+      this.state.backend = action.backend === "duckdb" ? "duckdb" : "rust";
+      this.state.notice = `Switched execution backend to ${this.state.backend}`;
       this.emit();
       return { ok: true, state: structuredClone(this.state) };
     }

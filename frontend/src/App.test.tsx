@@ -12,6 +12,7 @@ describe("Data Wrangler 3-column workbench", () => {
     expect(await screen.findByTestId("dw-toolbar")).toBeInTheDocument();
     expect(screen.getByText("dagwrangler")).toBeInTheDocument();
     expect(screen.getByText(/Sampled · Run Full Audit/)).toBeInTheDocument();
+    expect(screen.getByTestId("dw-sampling-summary")).toHaveTextContent(/semi_join/);
     expect(screen.getByText("OPERATIONS")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Union" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Deduplicate" })).toBeInTheDocument();
@@ -80,9 +81,12 @@ describe("Data Wrangler 3-column workbench", () => {
     expect(screen.getByText("Verified")).toBeInTheDocument();
   });
 
-  it("switches Code Preview targets and cycles theme mode", async () => {
+  it("switches Code Preview targets, execution backend, and cycles theme mode", async () => {
     render(<App transport={new MockTransport()} />);
     await screen.findByTestId("dw-code-drawer");
+
+    fireEvent.change(screen.getByLabelText("Execution backend"), { target: { value: "duckdb" } });
+    expect(await screen.findByText(/DuckDB ·/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: "polars" }));
     expect(await screen.findByText(/import polars as pl/)).toBeInTheDocument();

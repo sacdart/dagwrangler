@@ -94,7 +94,9 @@ def serialize_pipeline_audit(report: PipelineAuditReport) -> dict[str, Any]:
         "pipeline_name": report.pipeline_name,
         "spec_hash": report.spec_hash,
         "status": report.status,
+        "backend": report.backend,
         "sampled": report.sampled,
+        "sampling_summary": {k: v.to_dict() for k, v in report.sampling_summary.items()},
         "is_verified": report.is_verified,
         "node_reports": nodes_out,
         "suggested_fixes": all_fixes,
@@ -169,6 +171,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "object",
                     "additionalProperties": {"type": "string"},
                 },
+                "backend": {"type": "string", "enum": ["auto", "rust", "duckdb"]},
             },
         },
     },
@@ -209,6 +212,7 @@ TOOLS: list[dict[str, Any]] = [
                     "additionalProperties": {"type": "string"},
                 },
                 "target": {"type": "string", "enum": list(VALID_TARGETS)},
+                "backend": {"type": "string", "enum": ["auto", "rust", "duckdb"]},
                 "output_path": {"type": "string"},
             },
         },
@@ -245,7 +249,11 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "audit_pipeline":
         spec = _load_spec_from_args(arguments)
         sources = _load_sources_map(arguments.get("sources"))
-        result = run_pipeline(spec, sources, force_full=True)
+        raw_backend = str(arguments.get("backend", "auto"))
+        if raw_backend not in ("auto", "rust", "duckdb"):
+            msg = f"Unsupported backend {raw_backend!r}"
+            raise ValueError(msg)
+        result = run_pipeline(spec, sources, force_full=True, backend=raw_backend)  # type: ignore[arg-type]
         return serialize_pipeline_audit(result.audit_report)
 
     if name == "record_signoff":
@@ -294,7 +302,11 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             msg = f"Unsupported target {raw_target!r}"
             raise ValueError(msg)
         target: TargetName = raw_target
-        result = run_pipeline(spec, sources, force_full=True)
+        raw_backend = str(arguments.get("backend", "auto"))
+        if raw_backend not in ("auto", "rust", "duckdb"):
+            msg = f"Unsupported backend {raw_backend!r}"
+            raise ValueError(msg)
+        result = run_pipeline(spec, sources, force_full=True, backend=raw_backend)  # type: ignore[arg-type]
         artifact = compile_pipeline(
             spec,
             target,

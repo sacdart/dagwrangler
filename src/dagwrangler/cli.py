@@ -14,11 +14,11 @@ from typing import cast
 import pyarrow as pa
 
 from dagwrangler.compiler import TargetName, UnverifiedPipelineError, compile_pipeline, verify_sync
-from dagwrangler.engine import run_pipeline
+from dagwrangler.engine import BackendPreference, run_pipeline
 from dagwrangler.mcp_server import load_table_file, run_stdio_server, serialize_pipeline_audit
 from dagwrangler.server import BrowserWorkbench
 from dagwrangler.spec import AuditSignOff, load_spec, save_spec
-from dagwrangler.widget.session import VALID_TARGETS, WorkbenchSession
+from dagwrangler.widget.session import VALID_BACKENDS, VALID_TARGETS, WorkbenchSession
 
 
 def _load_source_arg(raw: str) -> tuple[str, pa.Table]:
@@ -47,10 +47,20 @@ def _format_audit_markdown(payload: dict[str, object]) -> str:
     lines = [
         f"# dagwrangler Audit: `{payload['pipeline_name']}` ({str(payload['status']).upper()})",
         "",
+        f"- Backend: `{payload.get('backend', 'rust')}`",
         f"- Verified: `{payload['is_verified']}`",
         f"- Spec SHA-256: `{payload['spec_hash']}`",
-        "",
     ]
+    sampling = payload.get("sampling_summary")
+    if payload.get("sampled") and isinstance(sampling, dict) and sampling:
+        parts = [
+            f"{k}={v['strategy']}({v['sampled_rows']}/{v['raw_rows']})"
+            for k, v in sampling.items()
+            if isinstance(v, dict)
+        ]
+        if parts:
+            lines.append(f"- Sampling: `{', '.join(parts)}`")
+    lines.append("")
     for nr in node_reports:
         assert isinstance(nr, dict)
         lines.append(f"## Node `{nr['node_id']}` (`{nr['op']}`) — {str(nr['status']).upper()}")
@@ -78,8 +88,18 @@ def _format_audit_text(payload: dict[str, object]) -> str:
     assert isinstance(node_reports, list)
     lines = [
         f"Pipeline {payload['pipeline_name']}: status={payload['status']} "
+        f"backend={payload.get('backend', 'rust')} "
         f"verified={payload['is_verified']} spec={str(payload['spec_hash'])[:12]}"
     ]
+    sampling = payload.get("sampling_summary")
+    if payload.get("sampled") and isinstance(sampling, dict) and sampling:
+        parts = [
+            f"{k}:{v['strategy']}({v['sampled_rows']}/{v['raw_rows']})"
+            for k, v in sampling.items()
+            if isinstance(v, dict)
+        ]
+        if parts:
+            lines.append(f"  sampling: {', '.join(parts)}")
     for nr in node_reports:
         assert isinstance(nr, dict)
         lines.append(f"  [{str(nr['status']).upper()}] {nr['node_id']} ({nr['op']})")
@@ -107,6 +127,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="NAME=PATH",
         help="Input table binding (parquet, csv, tsv, json, jsonl). Repeatable.",
     )
+    p_open.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default="auto",
+        help="Execution backend (default: auto).",
+    )
     p_open.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_open.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     p_open.add_argument(
@@ -128,6 +154,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Input table binding (parquet, csv, tsv, json, jsonl). Repeatable.",
     )
     p_audit.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default="auto",
+        help="Execution backend (default: auto).",
+    )
+    p_audit.add_argument(
         "--format",
         choices=("json", "markdown", "text"),
         default="text",
@@ -146,6 +178,12 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         metavar="NAME=PATH",
         help="Input table binding. Repeatable.",
+    )
+    p_signoff.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default="auto",
+        help="Execution backend (default: auto).",
     )
     p_signoff.add_argument("--node", required=True, help="Target node id.")
     p_signoff.add_argument("--check", required=True, help="Audit check name to sign off.")
@@ -168,6 +206,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME=PATH",
         help="Input table binding required when auditing before compilation.",
+    )
+    p_compile.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default="auto",
+        help="Execution backend (default: auto).",
     )
     p_compile.add_argument(
         "--target",
@@ -202,7 +246,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "open":
         sources = _load_sources(args.source)
-        session = WorkbenchSession(sources=sources, spec=args.spec)
+        backend = cast(BackendPreference, args.backend)
+        session = WorkbenchSession(sources=sources, spec=args.spec, backend=backend)
         server = BrowserWorkbench(
             session,
             host=args.host,
@@ -222,7 +267,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "audit":
         spec = load_spec(args.spec)
         sources = _load_sources(args.source)
-        result = run_pipeline(spec, sources, force_full=True)
+        backend = cast(BackendPreference, args.backend)
+        result = run_pipeline(spec, sources, force_full=True, backend=backend)
         payload = serialize_pipeline_audit(result.audit_report)
         if args.format == "json":
             rendered = json.dumps(payload, indent=2, default=str) + "\n"
@@ -249,12 +295,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_spec_path = Path(args.out) if args.out else spec_path
         spec = load_spec(spec_path)
         sources = _load_sources(args.source)
+        backend = cast(BackendPreference, args.backend)
         reason = str(args.reason).strip()
         if not reason:
             print("error: --reason must be non-empty", file=sys.stderr)
             return 1
 
-        initial = run_pipeline(spec, sources, force_full=True)
+        initial = run_pipeline(spec, sources, force_full=True, backend=backend)
         node_map = initial.audit_report.node_map()
         if args.node not in node_map:
             print(f"error: node {args.node!r} not found in audit report", file=sys.stderr)
@@ -277,7 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         updated_spec = spec.with_signoff(args.node, signoff)
         save_spec(updated_spec, out_spec_path)
-        refreshed = run_pipeline(updated_spec, sources, force_full=True)
+        refreshed = run_pipeline(updated_spec, sources, force_full=True, backend=backend)
         refreshed_finding = next(
             f
             for f in refreshed.audit_report.node_map()[args.node].findings
@@ -301,11 +348,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "compile":
         spec = load_spec(args.spec)
         target = cast(TargetName, args.target)
+        backend = cast(BackendPreference, args.backend)
         audit_report = None
         schemas = None
         if not args.no_verify:
             sources = _load_sources(args.source)
-            result = run_pipeline(spec, sources, force_full=True)
+            result = run_pipeline(spec, sources, force_full=True, backend=backend)
             audit_report = result.audit_report
             schemas = result.schemas()
         try:

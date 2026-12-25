@@ -23,6 +23,7 @@ use dagwrangler_core::relational::{
     execute_deduplicate as core_execute_deduplicate, execute_sort as core_execute_sort,
     execute_union as core_execute_union,
 };
+use dagwrangler_core::sampling::filter_by_key_set as core_filter_by_key_set;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -495,6 +496,36 @@ fn execute_sort<'py>(
     batch_to_pyarrow(py, out_batch)
 }
 
+#[pyfunction]
+#[pyo3(signature = (target, key_source, target_key_cols, source_key_cols, unmatched_sample_rows=200, max_rows=None))]
+fn filter_by_key_set<'py>(
+    py: Python<'py>,
+    target: PyTable,
+    key_source: PyTable,
+    target_key_cols: Vec<String>,
+    source_key_cols: Vec<String>,
+    unmatched_sample_rows: usize,
+    max_rows: Option<usize>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let target_batch = table_to_batch(target)?;
+    let source_batch = table_to_batch(key_source)?;
+    let (out_batch, stats) = core_filter_by_key_set(
+        &target_batch,
+        &source_batch,
+        &target_key_cols,
+        &source_key_cols,
+        unmatched_sample_rows,
+        max_rows,
+    )
+    .map_err(to_py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("raw_rows", stats.raw_rows)?;
+    out.set_item("matched_rows", stats.matched_rows)?;
+    out.set_item("unmatched_retained", stats.unmatched_retained)?;
+    out.set_item("output_rows", stats.output_rows)?;
+    Ok((batch_to_pyarrow(py, out_batch)?, out))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
@@ -518,5 +549,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execute_union, m)?)?;
     m.add_function(wrap_pyfunction!(execute_deduplicate, m)?)?;
     m.add_function(wrap_pyfunction!(execute_sort, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_by_key_set, m)?)?;
     Ok(())
 }
