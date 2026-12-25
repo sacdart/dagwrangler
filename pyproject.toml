@@ -9,6 +9,32 @@ description = "Audited, Rust/Arrow-powered DAG data wrangling in notebooks that 
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
+authors = [{ name = "sacdart" }]
+keywords = [
+    "data-wrangling",
+    "arrow",
+    "rust",
+    "jupyter",
+    "anywidget",
+    "pandas",
+    "polars",
+    "duckdb",
+    "data-quality",
+    "audit",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Framework :: Jupyter",
+]
 dependencies = [
     "anywidget>=0.9",
     "pandas>=2.2",
@@ -17,6 +43,11 @@ dependencies = [
     "pyyaml>=6.0",
     "traitlets>=5.14",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sacdart/dagwrangler"
+Repository = "https://github.com/sacdart/dagwrangler"
+Issues = "https://github.com/sacdart/dagwrangler/issues"
 
 [project.scripts]
 dagwrangler = "dagwrangler.cli:main"
@@ -49,10 +80,11 @@ dev = [
 manifest-path = "crates/dagwrangler-py/Cargo.toml"
 python-source = "src"
 module-name = "dagwrangler._core"
-features = ["extension-module"]
+features = ["extension-module", "abi3"]
+strip = true
 include = [
-    { path = "src/dagwrangler/static/widget.js", format = "wheel" },
-    { path = "src/dagwrangler/static/widget.css", format = "wheel" },
+    { path = "src/dagwrangler/static/widget.js", format = ["sdist", "wheel"] },
+    { path = "src/dagwrangler/static/widget.css", format = ["sdist", "wheel"] },
 ]
 
 [tool.uv]

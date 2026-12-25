@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [features]
 extension-module = ["pyo3/extension-module"]
+abi3 = ["pyo3/abi3-py312"]
 
 [dependencies]
 arrow-array = { workspace = true }
