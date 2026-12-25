@@ -279,15 +279,17 @@ jobs:
           required = {
               "dagwrangler/static/widget.js",
               "dagwrangler/static/widget.css",
-              "dagwrangler/_core.abi3.pyd",
           }
           missing = required - names
           assert not missing, f"Missing files in {whl}: {sorted(missing)}"
+          assert any(
+              n in names for n in ("dagwrangler/_core.pyd", "dagwrangler/_core.abi3.pyd")
+          ), f"Missing Windows extension module in {whl}"
           print(f"Verified contents of {whl}")
           PY
           python -m venv "$RUNNER_TEMP/smoke-venv"
-          "$RUNNER_TEMP/smoke-venv/Scripts/pip.exe" install --upgrade pip
-          "$RUNNER_TEMP/smoke-venv/Scripts/pip.exe" install dist/*.whl
+          "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -m pip install --upgrade pip
+          "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -m pip install dist/*.whl
           (
             cd "$RUNNER_TEMP"
             "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -c '
