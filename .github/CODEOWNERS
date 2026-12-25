@@ -1,0 +1,19 @@
+# Default owner for everything in the repository
+* @sacdart
+
+# Workflows, release automation, and governance
+/.github/ @sacdart
+
+# Rust/Arrow core and PyO3 bindings
+/crates/ @sacdart
+
+# Python orchestration, compilers, CLI, and MCP server
+/src/ @sacdart
+
+# React / TypeScript workbench frontend
+/frontend/ @sacdart
+
+# Documentation site and examples
+/docs/ @sacdart
+/examples/ @sacdart
+/mkdocs.yml @sacdart

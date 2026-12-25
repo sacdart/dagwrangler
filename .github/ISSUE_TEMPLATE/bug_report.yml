@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a bug, crash, or incorrect audit/compiler output in dagwrangler.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Steps, Python snippet, YAML pipeline spec, or CLI command that reproduces the bug.
+      placeholder: |
+        import dagwrangler as dw
+        ...
+      render: python
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: dagwrangler & Python version
+      placeholder: "dagwrangler 0.1.0, Python 3.12.x"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & IDE / notebook environment
+      placeholder: "macOS 15 / Linux / Windows — VS Code / Cursor / JupyterLab / Colab / CLI"
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Error traceback or audit report
+      description: Paste any relevant traceback, CLI output, or AuditFinding JSON/Markdown.
+      render: text
